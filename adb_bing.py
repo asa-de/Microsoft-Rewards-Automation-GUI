@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -24,6 +25,19 @@ StopFn = Callable[[], bool]
 BING_PKG = "com.microsoft.bing"
 BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 EMAIL_RE = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.I)
+
+# 批量账号各自线程并行跑；同一台手机的 ADB 操作必须串行，否则会互相 force-stop / dump
+_ADB_LOCKS_GUARD = threading.Lock()
+_ADB_DEVICE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _device_lock(serial: str) -> threading.Lock:
+    with _ADB_LOCKS_GUARD:
+        lock = _ADB_DEVICE_LOCKS.get(serial)
+        if lock is None:
+            lock = threading.Lock()
+            _ADB_DEVICE_LOCKS[serial] = lock
+        return lock
 
 
 def _exe_dir() -> Path:
@@ -413,60 +427,76 @@ def _is_settings_page(root: ET.Element) -> bool:
     )
 
 
-def _open_profile(adb: Path, serial: str) -> ET.Element:
-    root = _dump_ui(adb, serial)
-    if _is_account_picker(root):
-        return root
-    if _is_profile_page(root):
-        return root
-
-    # 设置页等：先返回主页再点头像
-    if _is_settings_page(root):
-        back = (
-            _find_click_point(root, "sa_template_header_action_back", "返回")
-            or _find_click_point(root, "sa_profile_header_action_back")
-        )
-        if back:
-            _tap(adb, serial, back[0], back[1])
-            time.sleep(1.2)
-            root = _dump_ui(adb, serial)
-            if _is_profile_page(root):
-                return root
-
-    # 主页头像：优先专用按钮，不要用个人页里的 sapphire_profile_image（会进设置）
-    avatar = None
+def _find_home_avatar(root: ET.Element) -> Optional[tuple[int, int, str]]:
+    """主页头像：优先 sa_profile_button，勿点个人页 sapphire_profile_image（会进设置）。"""
     for n in _iter_nodes(root):
         rid = n.attrib.get("resource-id") or ""
         desc = (n.attrib.get("content-desc") or "").strip()
         if "sa_profile_button" in rid or (desc == "个人资料" and "sapphire_profile_image" not in rid):
             c = _bounds_center(n.attrib.get("bounds") or "")
             if c:
-                avatar = (c[0], c[1], desc or rid)
-                break
-    if not avatar:
-        avatar = _find_click_point(root, "sa_profile_button")
-    if not avatar:
-        back = _find_click_point(root, "sa_template_header_action_back", "返回")
-        if back:
-            _tap(adb, serial, back[0], back[1])
-            time.sleep(1.2)
-            root = _dump_ui(adb, serial)
-            if _is_profile_page(root):
-                return root
-            avatar = _find_click_point(root, "sa_profile_button")
-    if not avatar:
-        raise RuntimeError("主页未找到头像入口")
-    _tap(adb, serial, avatar[0], avatar[1])
-    time.sleep(2.0)
-    root = _dump_ui(adb, serial)
-    if _is_settings_page(root):
-        # 误进设置：返回到个人页
-        back = _find_click_point(root, "sa_template_header_action_back", "返回")
-        if back:
-            _tap(adb, serial, back[0], back[1])
-            time.sleep(1.2)
-            root = _dump_ui(adb, serial)
-    return root
+                return (c[0], c[1], desc or rid)
+    return _find_click_point(root, "sa_profile_button")
+
+
+def _open_profile(adb: Path, serial: str) -> ET.Element:
+    last_err = "主页未找到头像入口"
+    for attempt in range(4):
+        root = _dump_ui(adb, serial)
+        if _is_account_picker(root):
+            return root
+        if _is_profile_page(root):
+            return root
+
+        # 设置页等：先返回主页再点头像
+        if _is_settings_page(root):
+            back = (
+                _find_click_point(root, "sa_template_header_action_back", "返回")
+                or _find_click_point(root, "sa_profile_header_action_back")
+            )
+            if back:
+                _tap(adb, serial, back[0], back[1])
+                time.sleep(1.2)
+                root = _dump_ui(adb, serial)
+                if _is_profile_page(root):
+                    return root
+
+        avatar = _find_home_avatar(root)
+        if not avatar:
+            back = _find_click_point(root, "sa_template_header_action_back", "返回")
+            if back:
+                _tap(adb, serial, back[0], back[1])
+                time.sleep(1.2)
+                root = _dump_ui(adb, serial)
+                if _is_profile_page(root):
+                    return root
+                avatar = _find_home_avatar(root)
+        if not avatar:
+            # 启动动画/并行干扰：回主页或轻量重启必应后再试
+            last_err = f"主页未找到头像入口（第 {attempt + 1}/4 次）"
+            if attempt < 3:
+                _dismiss_ui_popups(adb, serial)
+                _adb_shell(adb, serial, "input", "keyevent", "KEYCODE_BACK", timeout=8.0)
+                time.sleep(0.6)
+                if attempt >= 1:
+                    _launch_bing(adb, serial, force_stop=False)
+                else:
+                    time.sleep(1.5)
+                continue
+            raise RuntimeError(last_err)
+
+        _tap(adb, serial, avatar[0], avatar[1])
+        time.sleep(2.0)
+        root = _dump_ui(adb, serial)
+        if _is_settings_page(root):
+            # 误进设置：返回到个人页
+            back = _find_click_point(root, "sa_template_header_action_back", "返回")
+            if back:
+                _tap(adb, serial, back[0], back[1])
+                time.sleep(1.2)
+                root = _dump_ui(adb, serial)
+        return root
+    raise RuntimeError(last_err)
 
 
 def _open_account_settings(adb: Path, serial: str, root: ET.Element) -> ET.Element:
@@ -792,29 +822,42 @@ async def complete_bing_app_checkin(
 
     email = _normalize_email(account_email or "")
     _log(f"ADB 应用签到：设备 {device}" + (f"，账号 {email}" if email else ""))
-    _wake_screen(adb, device)
-    if not _is_screen_on(adb, device):
-        raise RuntimeError("无法点亮屏幕，请手动亮屏并解锁后再试")
-    _log("ADB 已点亮屏幕")
-    _launch_bing(adb, device)
-    if _stopped():
-        return {"ok": False, "stopped": True, "device": device}
 
-    active = None
-    if email:
-        active = await switch_bing_account(adb, device, email, log=log)
-        # 不 force-stop，保留刚登录会话
-        _back_to_home(adb, device)
+    # 多账号并行时串行占用同一设备，避免互相 force-stop / 抢 uiautomator
+    lock = _device_lock(device)
+    waited = False
+    while not lock.acquire(timeout=1.0):
         if _stopped():
-            return {"ok": False, "stopped": True, "device": device, "account": active}
+            return {"ok": False, "stopped": True, "device": device}
+        if not waited:
+            _log(f"ADB 设备忙碌，等待独占: {device}")
+            waited = True
+    try:
+        _wake_screen(adb, device)
+        if not _is_screen_on(adb, device):
+            raise RuntimeError("无法点亮屏幕，请手动亮屏并解锁后再试")
+        _log("ADB 已点亮屏幕")
+        _launch_bing(adb, device)
+        if _stopped():
+            return {"ok": False, "stopped": True, "device": device}
 
-    checked = await _do_checkin(adb, device, log=log)
-    _log("ADB 应用签到结束" + ("（检测到已勾选标记）" if checked else ""))
-    return {
-        "ok": True,
-        "device": device,
-        "checked": checked,
-        "account": active or email or None,
-        "package": BING_PKG,
-        "flow": "switch_account_checkin" if email else "avatar_rewards_checkin",
-    }
+        active = None
+        if email:
+            active = await switch_bing_account(adb, device, email, log=log)
+            # 不 force-stop，保留刚登录会话
+            _back_to_home(adb, device)
+            if _stopped():
+                return {"ok": False, "stopped": True, "device": device, "account": active}
+
+        checked = await _do_checkin(adb, device, log=log)
+        _log("ADB 应用签到结束" + ("（检测到已勾选标记）" if checked else ""))
+        return {
+            "ok": True,
+            "device": device,
+            "checked": checked,
+            "account": active or email or None,
+            "package": BING_PKG,
+            "flow": "switch_account_checkin" if email else "avatar_rewards_checkin",
+        }
+    finally:
+        lock.release()
