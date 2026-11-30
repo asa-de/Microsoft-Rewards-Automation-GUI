@@ -1096,6 +1096,156 @@ async def _attach_earn_progress(page, userinfo: dict) -> dict:
         return userinfo
 
 
+_PASSKEY_SKIP_LABELS = (
+    "取消",
+    "跳过",
+    "暂时跳过",
+    "稍后再说",
+    "以后再说",
+    "暂不",
+    "不用了",
+    "Cancel",
+    "Skip",
+    "Not now",
+    "Later",
+    "No thanks",
+)
+
+
+def _url_is_passkey_interrupt(url: str) -> bool:
+    """Passkey/密钥设置中断页：应点「取消」跳过。"""
+    u = (url or "").lower()
+    return any(
+        x in u
+        for x in (
+            "passkey",
+            "fido/create",
+            "interrupt/passkey",
+            "account.live.com/interrupt",
+        )
+    )
+
+
+def _url_is_auth_flow(url: str) -> bool:
+    """OAuth / Passkey 整段跳转（等待结算，Passkey 才点取消）。"""
+    u = (url or "").lower()
+    return _url_is_passkey_interrupt(u) or any(
+        x in u
+        for x in (
+            "login.live.com",
+            "login.microsoft.com",
+            "oauth20_authorize",
+        )
+    )
+
+
+async def _click_passkey_skip(page) -> bool:
+    for label in _PASSKEY_SKIP_LABELS:
+        try:
+            loc = page.get_by_role("button", name=label)
+            if await loc.count() > 0 and await loc.first.is_visible():
+                await loc.first.click(timeout=2000)
+                return True
+        except Exception:
+            pass
+        try:
+            loc = page.get_by_text(label, exact=True)
+            if await loc.count() > 0 and await loc.first.is_visible():
+                await loc.first.click(timeout=2000)
+                return True
+        except Exception:
+            pass
+    try:
+        await page.keyboard.press("Escape")
+    except Exception:
+        pass
+    return False
+
+
+async def ensure_rewards_session(page, *, timeout_ms: int = 45000) -> str:
+    """打开 Rewards 并越过 OAuth / Passkey「设置密钥」中断，落到已登录仪表盘。
+
+    近年微软常在进 Rewards 前弹出 fido/create；不点「取消」时 getuserinfo 会 401，
+    且 scrape 的 evaluate 会被导航打断（Execution context was destroyed）。
+    """
+    deadline = time.monotonic() + max(5.0, timeout_ms / 1000.0)
+    try:
+        cur = page.url or ""
+    except Exception:
+        cur = ""
+    if "rewards.bing.com" not in (cur or "") or _url_is_auth_flow(cur):
+        try:
+            await page.goto(
+                "https://rewards.bing.com/dashboard",
+                wait_until="commit",
+                timeout=min(timeout_ms, 60000),
+            )
+        except Exception:
+            pass
+
+    last_url = cur or ""
+    while time.monotonic() < deadline:
+        try:
+            url = page.url or ""
+        except Exception:
+            url = ""
+        last_url = url or last_url
+
+        if _url_is_passkey_interrupt(url):
+            await _click_passkey_skip(page)
+            await page.wait_for_timeout(1100)
+            continue
+
+        if _url_is_auth_flow(url):
+            # OAuth 中间页：等自动跳转，不要乱点取消
+            await page.wait_for_timeout(1100)
+            continue
+
+        if "rewards.bing.com" in url:
+            try:
+                await page.wait_for_load_state(DOMCONTENTLOADED, timeout=5000)
+            except Exception:
+                pass
+            try:
+                body = ((await page.inner_text("body", timeout=3500)) or "")[:500]
+            except Exception as e:
+                if "destroyed" in str(e).lower() or "navigation" in str(e).lower():
+                    await page.wait_for_timeout(900)
+                    continue
+                body = ""
+
+            if ("创建帐户" in body and "登录" in body) or (
+                "Sign in" in body and ("Create one" in body or "Create account" in body)
+            ):
+                raise RuntimeError("Rewards 会话已失效，请重新登录该账号")
+
+            if any(
+                k in body
+                for k in ("可用积分", "兑换", "金牌会员", "银牌会员", "积分赚取", "每日活动", "Daily set")
+            ):
+                return url
+
+            await page.wait_for_timeout(900)
+            continue
+
+        await page.wait_for_timeout(900)
+
+    try:
+        await page.goto(
+            "https://rewards.bing.com/dashboard",
+            wait_until=DOMCONTENTLOADED,
+            timeout=30000,
+        )
+        await page.wait_for_timeout(1200)
+        if _url_is_passkey_interrupt(page.url or ""):
+            await _click_passkey_skip(page)
+            await page.wait_for_timeout(1500)
+        last_url = page.url or last_url
+    except Exception:
+        pass
+    return last_url
+
+
 async def fetch_rewards_userinfo(context, *, timeout_ms: int = 15000, page=None):
     """从 Rewards API 拉取用户信息（使用当前 context 的 Cookie 身份）。
 
@@ -1104,18 +1254,11 @@ async def fetch_rewards_userinfo(context, *, timeout_ms: int = 15000, page=None)
     """
     if page is not None:
         try:
-            cur = ""
-            try:
-                cur = page.url or ""
-            except Exception:
-                cur = ""
-            if "rewards.bing.com" not in cur:
-                await page.goto(
-                    "https://rewards.bing.com/",
-                    wait_until=DOMCONTENTLOADED,
-                    timeout=min(timeout_ms, 60000),
-                )
-                await page.wait_for_timeout(800)
+            await ensure_rewards_session(
+                page, timeout_ms=min(max(timeout_ms, 15000) * 2, 60000)
+            )
+        except RuntimeError:
+            raise
         except Exception:
             pass
 
@@ -1200,7 +1343,14 @@ def _parse_balance_level_from_html(html: str) -> tuple[int | None, int | None]:
 
 async def scrape_rewards_userinfo_from_page(page) -> dict:
     """从新版 Rewards 页面抓取积分信息，构造与旧 getuserinfo 近似的结构。"""
-    # 统一落到 dashboard，并重试等待前端渲染出积分
+    # 先越过 Passkey/OAuth，再统一落到 dashboard 并重试等待前端渲染
+    try:
+        await ensure_rewards_session(page, timeout_ms=45000)
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+
     last_url = ""
     balance = None
     level_num = None
@@ -1218,12 +1368,24 @@ async def scrape_rewards_userinfo_from_page(page) -> dict:
             cur = page.url or ""
         except Exception:
             cur = ""
-        if "/dashboard" not in cur or "rewards.bing.com" not in cur:
-            await page.goto(
-                "https://rewards.bing.com/dashboard",
-                wait_until=DOMCONTENTLOADED,
-                timeout=60000,
-            )
+        if _url_is_auth_flow(cur):
+            try:
+                await ensure_rewards_session(page, timeout_ms=30000)
+                cur = page.url or ""
+            except Exception:
+                pass
+        if "/dashboard" not in cur or "rewards.bing.com" not in cur or _url_is_auth_flow(cur):
+            try:
+                await page.goto(
+                    "https://rewards.bing.com/dashboard",
+                    wait_until=DOMCONTENTLOADED,
+                    timeout=60000,
+                )
+            except Exception:
+                pass
+            if _url_is_passkey_interrupt(page.url or ""):
+                await _click_passkey_skip(page)
+                await page.wait_for_timeout(1200)
         elif attempt > 0:
             try:
                 await page.reload(wait_until=DOMCONTENTLOADED, timeout=60000)
@@ -1235,108 +1397,120 @@ async def scrape_rewards_userinfo_from_page(page) -> dict:
         html = ""
         try:
             html = await page.content()
-        except Exception:
+        except Exception as e:
+            if "destroyed" in str(e).lower() or "navigation" in str(e).lower():
+                await page.wait_for_timeout(1200)
+                continue
             html = ""
         balance, level_num = _parse_balance_level_from_html(html)
 
-        scraped = await page.evaluate(
-            """() => {
-              const body = (document.body && document.body.innerText) || '';
-              const num = (s) => (s == null ? null : Number(String(s).replace(/,/g, '')));
-              const norm = (s) => (s || '').trim().replace(/\\s+/g, ' ');
-              const yOf = (el) => {
-                try { return el.getBoundingClientRect().top + window.scrollY; }
-                catch (e) { return 0; }
-              };
-              // 统计某分区内：带 +分 的待做卡 / 已完成卡
-              const countSection = (titles, nextReSource) => {
-                const titleSet = (titles || []).map(norm).filter(Boolean);
-                let heading = null;
-                for (const el of document.querySelectorAll('h1,h2,h3,h4,h5,h6,div,span,p')) {
-                  const own = norm(el.innerText || '');
-                  if (!own || own.length > 24) continue;
-                  if (titleSet.some((t) => own === t || (own.startsWith(t) && own.length <= t.length + 6))) {
-                    heading = el;
-                    break;
-                  }
-                }
-                if (!heading) return { pending: 0, done: 0, pointsPending: 0 };
-                const headingY = yOf(heading);
-                let nextRe;
-                try { nextRe = new RegExp(nextReSource, 'i'); } catch (e) { nextRe = /^(更多|探索|游戏)/i; }
-                let nextY = Infinity;
-                for (const el of document.querySelectorAll('h1,h2,h3,h4,h5,h6,div,span,p')) {
-                  const own = norm(el.innerText || '');
-                  if (!own || own.length > 28) continue;
-                  if (titleSet.some((t) => own === t || own.startsWith(t))) continue;
-                  if (!nextRe.test(own)) continue;
-                  const y = yOf(el);
-                  if (y > headingY + 20 && y < nextY) nextY = y;
-                }
-                const seen = new Set();
-                let pending = 0, done = 0, pointsPending = 0;
-                for (const el of document.querySelectorAll('a[href], button, [role="link"], [role="button"]')) {
-                  const y = yOf(el);
-                  if (y < headingY - 4 || y >= nextY) continue;
-                  let scope = el;
-                  for (let i = 0; i < 5; i++) {
-                    const p = scope.parentElement;
-                    if (!p) break;
-                    const pt = norm(p.innerText || '');
-                    if (pt.length > 0 && pt.length <= 220 && !titleSet.some((t) => pt.startsWith(t))) scope = p;
-                    else break;
-                  }
-                  const nearby = norm(scope.innerText || '').slice(0, 220);
-                  if (!nearby || nearby.length < 4) continue;
-                  const key = nearby.slice(0, 80);
-                  if (seen.has(key)) continue;
-                  seen.add(key);
-                  const m = nearby.match(/\\+\\s*(\\d+)/);
-                  if (m) {
-                    pending += 1;
-                    pointsPending += Number(m[1]) || 0;
-                  } else if (/(已完成|completed|已领取)/i.test(nearby)) {
-                    done += 1;
-                  }
-                }
-                return { pending, done, pointsPending };
-              };
+        try:
+            scraped = await page.evaluate(
+                """() => {
+                  const body = (document.body && document.body.innerText) || '';
+                  const num = (s) => (s == null ? null : Number(String(s).replace(/,/g, '')));
+                  const norm = (s) => (s || '').trim().replace(/\\s+/g, ' ');
+                  const yOf = (el) => {
+                    try { return el.getBoundingClientRect().top + window.scrollY; }
+                    catch (e) { return 0; }
+                  };
+                  // 统计某分区内：带 +分 的待做卡 / 已完成卡
+                  const countSection = (titles, nextReSource) => {
+                    const titleSet = (titles || []).map(norm).filter(Boolean);
+                    let heading = null;
+                    for (const el of document.querySelectorAll('h1,h2,h3,h4,h5,h6,div,span,p')) {
+                      const own = norm(el.innerText || '');
+                      if (!own || own.length > 24) continue;
+                      if (titleSet.some((t) => own === t || (own.startsWith(t) && own.length <= t.length + 6))) {
+                        heading = el;
+                        break;
+                      }
+                    }
+                    if (!heading) return { pending: 0, done: 0, pointsPending: 0 };
+                    const headingY = yOf(heading);
+                    let nextRe;
+                    try { nextRe = new RegExp(nextReSource, 'i'); } catch (e) { nextRe = /^(更多|探索|游戏)/i; }
+                    let nextY = Infinity;
+                    for (const el of document.querySelectorAll('h1,h2,h3,h4,h5,h6,div,span,p')) {
+                      const own = norm(el.innerText || '');
+                      if (!own || own.length > 28) continue;
+                      if (titleSet.some((t) => own === t || own.startsWith(t))) continue;
+                      if (!nextRe.test(own)) continue;
+                      const y = yOf(el);
+                      if (y > headingY + 20 && y < nextY) nextY = y;
+                    }
+                    const seen = new Set();
+                    let pending = 0, done = 0, pointsPending = 0;
+                    for (const el of document.querySelectorAll('a[href], button, [role="link"], [role="button"]')) {
+                      const y = yOf(el);
+                      if (y < headingY - 4 || y >= nextY) continue;
+                      let scope = el;
+                      for (let i = 0; i < 5; i++) {
+                        const p = scope.parentElement;
+                        if (!p) break;
+                        const pt = norm(p.innerText || '');
+                        if (pt.length > 0 && pt.length <= 220 && !titleSet.some((t) => pt.startsWith(t))) scope = p;
+                        else break;
+                      }
+                      const nearby = norm(scope.innerText || '').slice(0, 220);
+                      if (!nearby || nearby.length < 4) continue;
+                      const key = nearby.slice(0, 80);
+                      if (seen.has(key)) continue;
+                      seen.add(key);
+                      const m = nearby.match(/\\+\\s*(\\d+)/);
+                      if (m) {
+                        pending += 1;
+                        pointsPending += Number(m[1]) || 0;
+                      } else if (/(已完成|completed|已领取)/i.test(nearby)) {
+                        done += 1;
+                      }
+                    }
+                    return { pending, done, pointsPending };
+                  };
 
-              const pointsMatch =
-                body.match(/可用积分[^\\d]{0,40}([\\d,]{2,})/) ||
-                body.match(/([\\d,]{2,})\\s*兑换/);
-              const levelMatch = body.match(/金牌会员|银牌会员|会员/);
-              const searchBlock = body.match(/必应[\\s\\S]{0,80}?搜索:\\s*(\\d+)\\s*\\/\\s*(\\d+)[\\s\\S]{0,40}?(\\d{1,4})/);
-              const searchMatch = searchBlock || body.match(/搜索:\\s*(\\d+)\\s*\\/\\s*(\\d+)/);
-              const activityBlock = body.match(/每日活动[\\s\\S]{0,80}?活动:\\s*(\\d+)\\s*\\/\\s*(\\d+)[\\s\\S]{0,40}?(\\d{1,4})/);
-              const activityMatch = activityBlock || body.match(/活动:\\s*(\\d+)\\s*\\/\\s*(\\d+)/);
-              const todayPointsMatch = body.match(/今日积分\\s*([\\d,]+)/);
-              const claimableMatch = body.match(/可领取\\s*([\\d,]+)/);
-              // 首页「每日任务」
-              const dailySet = countSection(
-                ['每日任务', 'Daily set', 'Daily Set', 'Daily tasks'],
-                '^(日常任务|每日活动|更多活动|探索|游戏|必应搜索|邀请|More activities|Earn|Redeem)'
-              );
-              return {
-                pointsText: pointsMatch ? pointsMatch[1].replace(/,/g, '') : null,
-                levelText: levelMatch ? levelMatch[0] : null,
-                searchDone: searchMatch ? Number(searchMatch[1]) : null,
-                searchTotal: searchMatch ? Number(searchMatch[2]) : null,
-                searchPoints: searchBlock ? num(searchBlock[3]) : null,
-                activityDone: activityMatch ? Number(activityMatch[1]) : null,
-                activityTotal: activityMatch ? Number(activityMatch[2]) : null,
-                activityPoints: activityBlock ? num(activityBlock[3]) : null,
-                dailySetPending: dailySet.pending,
-                dailySetDone: dailySet.done,
-                dailySetPointsPending: dailySet.pointsPending,
-                todayPoints: todayPointsMatch ? num(todayPointsMatch[1]) : null,
-                claimable: claimableMatch ? num(claimableMatch[1]) : null,
-                title: document.title || '',
-                url: location.href || '',
-                hasRewardsTitle: /Microsoft Rewards|积分商城/.test(document.title || ''),
-              };
-            }"""
-        )
+                  const pointsMatch =
+                    body.match(/可用积分[^\\d]{0,40}([\\d,]{2,})/) ||
+                    body.match(/([\\d,]{2,})\\s*兑换/);
+                  const levelMatch = body.match(/金牌会员|银牌会员|会员/);
+                  const searchBlock = body.match(/必应[\\s\\S]{0,80}?搜索:\\s*(\\d+)\\s*\\/\\s*(\\d+)[\\s\\S]{0,40}?(\\d{1,4})/);
+                  const searchMatch = searchBlock || body.match(/搜索:\\s*(\\d+)\\s*\\/\\s*(\\d+)/);
+                  const activityBlock = body.match(/每日活动[\\s\\S]{0,80}?活动:\\s*(\\d+)\\s*\\/\\s*(\\d+)[\\s\\S]{0,40}?(\\d{1,4})/);
+                  const activityMatch = activityBlock || body.match(/活动:\\s*(\\d+)\\s*\\/\\s*(\\d+)/);
+                  const todayPointsMatch = body.match(/今日积分\\s*([\\d,]+)/);
+                  const claimableMatch = body.match(/可领取\\s*([\\d,]+)/);
+                  // 首页「每日任务」
+                  const dailySet = countSection(
+                    ['每日任务', 'Daily set', 'Daily Set', 'Daily tasks'],
+                    '^(日常任务|每日活动|更多活动|探索|游戏|必应搜索|邀请|More activities|Earn|Redeem)'
+                  );
+                  return {
+                    pointsText: pointsMatch ? pointsMatch[1].replace(/,/g, '') : null,
+                    levelText: levelMatch ? levelMatch[0] : null,
+                    searchDone: searchMatch ? Number(searchMatch[1]) : null,
+                    searchTotal: searchMatch ? Number(searchMatch[2]) : null,
+                    searchPoints: searchBlock ? num(searchBlock[3]) : null,
+                    activityDone: activityMatch ? Number(activityMatch[1]) : null,
+                    activityTotal: activityMatch ? Number(activityMatch[2]) : null,
+                    activityPoints: activityBlock ? num(activityBlock[3]) : null,
+                    dailySetPending: dailySet.pending,
+                    dailySetDone: dailySet.done,
+                    dailySetPointsPending: dailySet.pointsPending,
+                    todayPoints: todayPointsMatch ? num(todayPointsMatch[1]) : null,
+                    claimable: claimableMatch ? num(claimableMatch[1]) : null,
+                    title: document.title || '',
+                    url: location.href || '',
+                    hasRewardsTitle: /Microsoft Rewards|积分商城/.test(document.title || ''),
+                  };
+                }"""
+            )
+        except Exception as e:
+            if "destroyed" in str(e).lower() or "navigation" in str(e).lower():
+                try:
+                    await ensure_rewards_session(page, timeout_ms=25000)
+                except Exception:
+                    await page.wait_for_timeout(1200)
+                continue
+            raise
         last_url = scraped.get("url") or cur
 
         if balance is None and scraped.get("pointsText"):
