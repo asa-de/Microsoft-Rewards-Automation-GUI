@@ -372,3 +372,6 @@ Assets/platform-tools-windows.zip
 # Local ADB/UI probe dumps
 Assets/_bing_*.xml
 Assets/_inspect/
+
+# Local runtime config (toggles saved by the GUI; each machine keeps its own)
+Assets/config.json
