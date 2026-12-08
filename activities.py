@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from playwright.async_api import Page, BrowserContext
 
-from main import DOMCONTENTLOADED
+from main import DOMCONTENTLOADED, ensure_rewards_session
 
 LogFn = Callable[[str], None]
 StopFn = Callable[[], bool]
@@ -783,6 +783,101 @@ async def collect_earn_offers(page: Page, *, include_completed: bool = False) ->
     )
 
 
+async def _read_claimable_amount(page: Page) -> Optional[int]:
+    """读顶部「可领取 N 领取」卡片；只认按钮文案，避免把「待领取」当成可领取。"""
+    try:
+        val = await page.evaluate(
+            """() => {
+              const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+              const btn = [...document.querySelectorAll('button')].find(
+                (b) => /^可领取\\s*[\\d,]+\\s*领取$/.test(norm(b.innerText || ''))
+              );
+              if (!btn) return null;
+              const m = norm(btn.innerText || '').match(/可领取\\s*([\\d,]+)/);
+              return m ? Number(String(m[1]).replace(/,/g, '')) : null;
+            }"""
+        )
+        if isinstance(val, bool) or val is None:
+            return None
+        return int(val)
+    except Exception:
+        return None
+
+
+async def _open_claim_dialog(page: Page, *, timeout_ms: int = 15000) -> bool:
+    """等 SPA 渲染出「可领取」卡并点开弹层。"""
+    deadline = time.monotonic() + max(3.0, timeout_ms / 1000.0)
+    while time.monotonic() < deadline:
+        loc = page.locator('button:has-text("可领取")')
+        try:
+            n = await loc.count()
+        except Exception:
+            n = 0
+        if n > 0:
+            try:
+                await loc.first.scroll_into_view_if_needed(timeout=2500)
+            except Exception:
+                pass
+            try:
+                await loc.first.click(timeout=4000)
+                return True
+            except Exception:
+                try:
+                    await loc.first.evaluate("node => node.click()")
+                    return True
+                except Exception:
+                    pass
+        await page.wait_for_timeout(800)
+    return False
+
+
+async def _click_dialog_claim(page: Page, *, timeout_ms: int = 8000) -> bool:
+    """点弹层里的「领取积分」按钮（真正记账的一步）。"""
+    selectors = (
+        '[role="dialog"] button:has-text("领取积分")',
+        'button:has-text("领取积分")',
+        '[role="dialog"] [role="button"]:has-text("领取积分")',
+        '[role="dialog"] button:has-text("领取")',
+    )
+    deadline = time.monotonic() + max(2.0, timeout_ms / 1000.0)
+    while time.monotonic() < deadline:
+        for sel in selectors:
+            try:
+                loc = page.locator(sel)
+                n = await loc.count()
+            except Exception:
+                continue
+            for i in range(min(n, 3)):
+                el = loc.nth(i)
+                try:
+                    if not await el.is_visible():
+                        continue
+                    # 0 分时按钮是禁用的，别当成点成功
+                    try:
+                        if not await el.is_enabled():
+                            continue
+                    except Exception:
+                        pass
+                    await el.click(timeout=3000)
+                    return True
+                except Exception:
+                    try:
+                        await el.evaluate("node => node.click()")
+                        return True
+                    except Exception:
+                        continue
+        await page.wait_for_timeout(500)
+    return False
+
+
+async def _close_claim_dialog(page: Page) -> None:
+    try:
+        await page.keyboard.press("Escape")
+        await page.wait_for_timeout(400)
+    except Exception:
+        pass
+
+
 async def claim_available_rewards(
     page: Page,
     *,
@@ -790,30 +885,43 @@ async def claim_available_rewards(
     log: Optional[LogFn] = None,
     should_stop: Optional[StopFn] = None,
 ) -> int:
-    """尝试领取仪表盘上的可领取积分。返回点击领取的次数。"""
+    """领取仪表盘「可领取」积分。返回点击次数。
+
+    实测：点「可领取 9 领取」只开弹层，必须在弹层里再点「领取积分」才记账；
+    且 SPA 首次渲染较慢，需等卡片出现。逐轮对照领取数额，归零或不再下降即停。
+    """
     if _stopped(should_stop):
         return 0
 
     _log(log, "开始自动领取...")
     clicks = 0
+
+    def _open_dashboard():
+        return page.goto(
+            "https://rewards.bing.com/dashboard",
+            wait_until=DOMCONTENTLOADED,
+            timeout=60000,
+        )
+
     try:
         if page.is_closed() and context is not None:
             pages = [p for p in context.pages if not p.is_closed()]
             page = pages[-1] if pages else await context.new_page()
-        await page.goto("https://rewards.bing.com/dashboard", wait_until=DOMCONTENTLOADED, timeout=60000)
-        await page.wait_for_timeout(2000)
+        # 先越过 Passkey/OAuth 中断，否则可能落到未登录页，看不到可领取卡
+        try:
+            await ensure_rewards_session(page, timeout_ms=45000)
+        except Exception:
+            pass
+        await _open_dashboard()
+        await page.wait_for_timeout(1500)
     except Exception as e:
         # 活动过程中旧 page 可能已关：用 context 新开一页再试一次
         if context is not None and ("closed" in str(e).lower() or "Target page" in str(e)):
             try:
                 pages = [p for p in context.pages if not p.is_closed()]
                 page = pages[-1] if pages else await context.new_page()
-                await page.goto(
-                    "https://rewards.bing.com/dashboard",
-                    wait_until=DOMCONTENTLOADED,
-                    timeout=60000,
-                )
-                await page.wait_for_timeout(2000)
+                await _open_dashboard()
+                await page.wait_for_timeout(1500)
             except Exception as e2:
                 _log(log, f"打开仪表盘失败: {e2}")
                 return 0
@@ -821,59 +929,59 @@ async def claim_available_rewards(
             _log(log, f"打开仪表盘失败: {e}")
             return 0
 
-    # 点击“可领取”卡片，并处理可能弹出的遮罩层
-    try:
-        claim_card = page.locator('button:has-text("可领取")')
-        if await claim_card.count() > 0:
-            await claim_card.first.click(timeout=5000)
-            clicks += 1
-            await page.wait_for_timeout(1200)
-    except Exception as e:
-        _log(log, f"点击可领取失败: {e}")
+    before = await _read_claimable_amount(page)
+    if before is not None:
+        _log(log, f"可领取 {before} 积分")
+    else:
+        # 页面还没渲染出可领取卡，再等一轮
+        await page.wait_for_timeout(2500)
+        before = await _read_claimable_amount(page)
+        if before is not None:
+            _log(log, f"可领取 {before} 积分")
 
-    # 在弹层/页面中寻找可点的“领取”
-    try:
-        candidates = page.locator(
-            'button:has-text("领取"), a:has-text("领取"), [role="button"]:has-text("领取"), p:has-text("领取")'
-        )
-        n = await candidates.count()
-        for i in range(min(n, 20)):
-            if _stopped(should_stop):
-                break
-            el = candidates.nth(i)
-            try:
-                text = ((await el.inner_text()) or "").strip().replace("\n", " ")
-            except Exception:
-                continue
-            if not re.search(r"领取", text):
-                continue
-            # 跳过仅展示“可领取”大卡片本身（避免循环点开）
-            if text.startswith("可领取") and "领取" in text and len(text) > 6:
-                # 仍允许点它内部，但优先短文本
-                if not re.search(r"^领取\s*>?$", text) and "领取积分" not in text:
-                    continue
-            try:
-                await el.click(timeout=2500, force=True)
-                clicks += 1
-                await _sleep(900, 1800)
-            except Exception:
-                try:
-                    await el.evaluate("node => node.click()")
-                    clicks += 1
-                    await _sleep(900, 1800)
-                except Exception:
-                    continue
-    except Exception as e:
-        _log(log, f"查找领取按钮失败: {e}")
+    claimed_any = False
+    for _round in range(4):
+        if _stopped(should_stop):
+            break
+        if before is not None and before <= 0:
+            break
 
-    # 关掉可能残留的遮罩
-    try:
-        await page.keyboard.press("Escape")
-        await page.wait_for_timeout(400)
-    except Exception:
-        pass
+        if not await _open_claim_dialog(page):
+            break
+        clicks += 1
+        await page.wait_for_timeout(random.randint(900, 1500))
 
-    _log(log, f"自动领取结束（触发 {clicks} 次点击）")
+        if not await _click_dialog_claim(page):
+            _log(log, "弹层里没找到「领取积分」按钮")
+            await _close_claim_dialog(page)
+            break
+        clicks += 1
+        claimed_any = True
+        await page.wait_for_timeout(random.randint(1200, 2000))
+
+        # 弹层关闭后刷新，拿最新可领取数额
+        await _close_claim_dialog(page)
+        try:
+            await _open_dashboard()
+            await page.wait_for_timeout(random.randint(1500, 2500))
+        except Exception:
+            pass
+        after = await _read_claimable_amount(page)
+        _log(log, f"领取后剩余可领取 {after if after is not None else '未知'} 积分")
+
+        if after is None:
+            break
+        if before is not None and after >= before:
+            # 数额没降（偶发记账延迟）：保留本轮次数上限，再试一轮
+            before = after
+            continue
+        before = after
+
+    await _close_claim_dialog(page)
+    if claimed_any:
+        _log(log, f"自动领取结束（触发 {clicks} 次点击）")
+    else:
+        _log(log, f"自动领取结束（无可领取或未点到，触发 {clicks} 次点击）")
     return clicks
 
 

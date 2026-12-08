@@ -1455,12 +1455,17 @@ class RewardsGUI(QtWidgets.QMainWindow):
                     )
                     break
 
-        # 4) 活动/搜索后再领取一次
+        # 4) 活动/搜索后再领取一次（积分入账有延迟，稍后再补一次）
         if self.enable_auto_claim and not _should_stop():
             try:
                 await claim_available_rewards(
                     page, context=context, log=_task_log, should_stop=_should_stop
                 )
+                if not _should_stop():
+                    await asyncio.sleep(8)
+                    await claim_available_rewards(
+                        page, context=context, log=_task_log, should_stop=_should_stop
+                    )
             except Exception as e:
                 self.log_signal.emit(f"{prefix}结束领取失败: {e}", "WARN")
 
