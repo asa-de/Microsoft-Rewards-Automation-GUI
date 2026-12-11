@@ -5,6 +5,7 @@ import random
 import re
 import sys
 import time
+import weakref
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote_plus
@@ -669,7 +670,7 @@ async def save_account_session(context, cookies_dir: Path, account: dict) -> tup
 
 
 
-_earn_progress_cache: dict = {"ts": 0.0, "data": None, "ver": 5}
+_earn_progress_cache: dict = {"ts": 0.0, "data": None, "ver": 5, "owner": None}
 _EARN_PROGRESS_TTL_SEC = 45.0
 _EARN_PROGRESS_VER = 5
 
@@ -703,10 +704,49 @@ def _normalize_stamps(raw_stamps) -> dict:
     }
 
 
+async def _wait_earn_page_ready(page, timeout_sec: float = 20.0) -> bool:
+    """等赚取页真正渲染；OAuth 重定向 / Passkey 中断时自动等待或跳过。"""
+    deadline = time.monotonic() + max(3.0, timeout_sec)
+    while time.monotonic() < deadline:
+        try:
+            url = page.url or ""
+        except Exception:
+            url = ""
+        if _url_is_passkey_interrupt(url):
+            try:
+                await _click_passkey_skip(page)
+            except Exception:
+                pass
+            await page.wait_for_timeout(900)
+            continue
+        if _url_is_auth_flow(url) or "rewards.bing.com/earn" not in url:
+            await page.wait_for_timeout(700)
+            continue
+        try:
+            ready = await page.evaluate(
+                """() => {
+                  const t = (document.body && document.body.innerText) || '';
+                  // 骨架页也有「连续打卡任务 / 日常任务」，必须看到今日积分和具体天数才算渲染完成
+                  return /今日积分/.test(t) && /第\\s*\\d+\\s*天/.test(t);
+                }"""
+            )
+        except Exception:
+            ready = False
+        if ready:
+            await page.wait_for_timeout(500)
+            return True
+        await page.wait_for_timeout(700)
+    return False
+
+
 async def scrape_earn_page_progress(page, *, force: bool = False) -> dict:
     """从赚取页抓连续打卡 / 印章奖励 / 日常任务。短缓存避免高频刷新反复跳转。"""
     now = time.time()
     cached = _earn_progress_cache.get("data")
+    # 缓存是全局的，必须绑定同一个 page，否则多账号并发刷新会串数据
+    owner = _earn_progress_cache.get("owner")
+    if owner is None or owner() is not page:
+        cached = None
     if (
         not force
         and cached is not None
@@ -728,11 +768,43 @@ async def scrape_earn_page_progress(page, *, force: bool = False) -> dict:
             cur = page.url or ""
         except Exception:
             cur = ""
+        if _url_is_auth_flow(cur):
+            # OAuth/Passkey 中断页：先落到已登录仪表盘，否则下面的跳转会被重定向链吞掉
+            try:
+                await ensure_rewards_session(page, timeout_ms=30000)
+            except Exception:
+                pass
+            try:
+                cur = page.url or ""
+            except Exception:
+                cur = ""
+
         if "rewards.bing.com/earn" not in cur:
-            await page.goto("https://rewards.bing.com/earn", wait_until=DOMCONTENTLOADED, timeout=45000)
-            await page.wait_for_timeout(1800)
+            # 用 commit 而不是 DOMCONTENTLOADED：OAuth 重定向会替换导航，
+            # 让 goto 一直等不到 domcontentloaded 而超时（超时后页面其实已渲染）。
+            try:
+                await page.goto(
+                    "https://rewards.bing.com/earn", wait_until="commit", timeout=45000
+                )
+            except Exception:
+                pass
+            ready = await _wait_earn_page_ready(page)
+            if not ready:
+                # OAuth 跳转后 SPA 会停在骨架页（无今日积分/天数），reload 一次通常能拿到数据
+                try:
+                    await page.reload(wait_until="commit", timeout=45000)
+                except Exception:
+                    pass
+                await _wait_earn_page_ready(page)
         else:
             await page.wait_for_timeout(400)
+            if not await _wait_earn_page_ready(page, timeout_sec=4.0):
+                # 已停在 /earn 但仍是骨架页（上次 OAuth 跳转留下的半成品），reload 一次
+                try:
+                    await page.reload(wait_until="commit", timeout=45000)
+                except Exception:
+                    pass
+                await _wait_earn_page_ready(page, timeout_sec=12.0)
 
         earn_extra = await page.evaluate(
             """() => {
@@ -1041,9 +1113,15 @@ async def scrape_earn_page_progress(page, *, force: bool = False) -> dict:
             "streaks": _normalize_streaks(earn_extra.get("streaks")),
             "stamps": _normalize_stamps(earn_extra.get("stamps")),
         }
-        _earn_progress_cache["ts"] = now
-        _earn_progress_cache["data"] = result
-        _earn_progress_cache["ver"] = _EARN_PROGRESS_VER
+        has_progress = bool(result["streaks"]) or result["stamps"].get("current") is not None
+        if has_progress:
+            _earn_progress_cache["ts"] = now
+            _earn_progress_cache["data"] = result
+            _earn_progress_cache["ver"] = _EARN_PROGRESS_VER
+            _earn_progress_cache["owner"] = weakref.ref(page)
+        elif cached is not None and _earn_progress_cache.get("ver") == _EARN_PROGRESS_VER:
+            # 页面未渲染完就抓会得到空结果，别污染缓存
+            return cached
     except Exception:
         if cached is not None and _earn_progress_cache.get("ver") == _EARN_PROGRESS_VER:
             return cached
@@ -1308,6 +1386,14 @@ async def fetch_rewards_userinfo(context, *, timeout_ms: int = 15000, page=None)
         detail = f"{e}"
         if page_err is not None:
             detail = f"page_fetch={page_err}; request={e}"
+        # 请求超时/连接被导向 /Signin 时，页面本身可能仍可用：同样回退到 DOM 抓取
+        if page is not None:
+            try:
+                return await scrape_rewards_userinfo_from_page(page)
+            except Exception as scrape_err:
+                raise RuntimeError(
+                    f"Rewards API 请求超时/失败: {detail}; scrape={scrape_err}"
+                ) from scrape_err
         raise RuntimeError(f"Rewards API 请求超时/失败: {detail}") from e
 
     if not resp.ok:
@@ -1631,25 +1717,52 @@ async def scrape_rewards_userinfo_from_page(page) -> dict:
             "title": scraped.get("title"),
             "url": scraped.get("url") or last_url,
         },
-        "_progress": {
-            "search_done": search_done,
-            "search_total": search_total,
-            "activity_done": activity_done,
-            "activity_total": activity_total,
-            "daily_set_done": daily_set_done,
-            "daily_set_total": daily_set_total,
-            "routine_done": routine_done,
-            "routine_total": routine_total,
-            "today_points": today_points,
-            "claimable": claimable,
-            "task_current": task_current,
-            "task_max": task_max,
-            "points_current": points_current,
-            "points_max": points_max,
-            "streaks": _normalize_streaks(earn_streaks),
-            "stamps": _normalize_stamps(earn_stamps),
-        },
+        "_progress": _build_scrape_progress(
+            search_done=search_done,
+            search_total=search_total,
+            activity_done=activity_done,
+            activity_total=activity_total,
+            daily_set_done=daily_set_done,
+            daily_set_total=daily_set_total,
+            routine_done=routine_done,
+            routine_total=routine_total,
+            today_points=today_points,
+            claimable=claimable,
+            task_current=task_current,
+            task_max=task_max,
+            points_current=points_current,
+            points_max=points_max,
+            earn_streaks=earn_streaks,
+            earn_stamps=earn_stamps,
+        ),
     }
+
+
+def _build_scrape_progress(**kw) -> dict:
+    """构造 _progress；连续打卡/印章抓取失败时省略字段，让面板沿用上一帧。"""
+    progress = {
+        "search_done": kw["search_done"],
+        "search_total": kw["search_total"],
+        "activity_done": kw["activity_done"],
+        "activity_total": kw["activity_total"],
+        "daily_set_done": kw["daily_set_done"],
+        "daily_set_total": kw["daily_set_total"],
+        "routine_done": kw["routine_done"],
+        "routine_total": kw["routine_total"],
+        "today_points": kw["today_points"],
+        "claimable": kw["claimable"],
+        "task_current": kw["task_current"],
+        "task_max": kw["task_max"],
+        "points_current": kw["points_current"],
+        "points_max": kw["points_max"],
+    }
+    streaks = _normalize_streaks(kw.get("earn_streaks"))
+    if streaks:
+        progress["streaks"] = streaks
+    stamps = _normalize_stamps(kw.get("earn_stamps"))
+    if stamps.get("current") is not None or stamps.get("total") is not None:
+        progress["stamps"] = stamps
+    return progress
 
 
 def _sum_counter_points(counter_items):
