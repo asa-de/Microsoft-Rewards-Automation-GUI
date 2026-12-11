@@ -8,7 +8,6 @@ import threading
 import time
 from pathlib import Path
 from typing import Dict, Optional
-from urllib.parse import quote_plus
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 from html import escape as html_escape
@@ -21,6 +20,8 @@ from main import (
     fetch_rewards_userinfo,
     generate_random_query,
     _perform_bing_search_like_human,
+    _goto_bing_search,
+    _is_bing_search_page,
     _maybe_human_scroll,
     _maybe_click_one_result,
     get_cookie_files,
@@ -1375,8 +1376,11 @@ class RewardsGUI(QtWidgets.QMainWindow):
             min_ms = delay_cfg["min_delay_ms"]
             max_ms = delay_cfg["max_delay_ms"]
 
-            if page.url == "about:blank" or "bing.com" not in (page.url or ""):
-                await page.goto("https://www.bing.com", wait_until=DOMCONTENTLOADED)
+            if not _is_bing_search_page(page.url or ""):
+                try:
+                    await page.goto("https://www.bing.com", wait_until="commit", timeout=25000)
+                except Exception:
+                    pass
             await asyncio.sleep(2)
 
             # 使用实时剩余次数动态计算循环次数，避免因初始估计误差导致提前结束
@@ -1400,18 +1404,17 @@ class RewardsGUI(QtWidgets.QMainWindow):
 
                 executed += 1
                 query = generate_random_query()
-                search_url = f"https://www.bing.com/search?q={quote_plus(query)}"
                 try:
                     self.log_signal.emit(f"{prefix}搜索: {query} | 剩余 {current_remaining} 次", "INFO")
                     self.status_signal.emit(f"搜索中，剩余 {current_remaining} 次", "orange")
 
                     ok = False
                     try:
-                        ok = await asyncio.wait_for(_perform_bing_search_like_human(page, query), timeout=25)
+                        ok = await asyncio.wait_for(_perform_bing_search_like_human(page, query), timeout=75)
                     except asyncio.TimeoutError:
                         self.log_signal.emit(f"{prefix}搜索超时，重试...", "WARN")
                         try:
-                            await page.goto("https://www.bing.com", wait_until=DOMCONTENTLOADED, timeout=20000)
+                            await page.goto("https://www.bing.com", wait_until="commit", timeout=20000)
                         except Exception:
                             pass
                         ok = False
@@ -1419,14 +1422,15 @@ class RewardsGUI(QtWidgets.QMainWindow):
                         ok = False
 
                     if not ok:
-                        await page.goto(search_url, wait_until=DOMCONTENTLOADED)
+                        if not await _goto_bing_search(page, query):
+                            self.log_signal.emit(f"{prefix}搜索页未能加载，稍后重试", "WARN")
                     await _maybe_human_scroll(page)
                     await _maybe_click_one_result(page)
 
                 except Exception as e:
                     self.log_signal.emit(f"{prefix}搜索失败: {e}", "WARN")
                     try:
-                        await page.goto("https://www.bing.com", wait_until=DOMCONTENTLOADED)
+                        await page.goto("https://www.bing.com", wait_until="commit", timeout=20000)
                     except Exception:
                         pass
 

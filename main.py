@@ -8,7 +8,7 @@ import time
 import weakref
 from pathlib import Path
 from typing import Optional
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 
 from playwright.async_api import async_playwright
 
@@ -125,20 +125,107 @@ async def _maybe_click_one_result(page) -> None:
     except Exception:
         return
 
+
+_BING_HOSTS = {"www.bing.com", "cn.bing.com", "bing.com"}
+
+
+def _is_bing_search_page(url: str) -> bool:
+    """判断当前是否停在可搜索的 Bing 主页/结果页。
+
+    注意不能用 `"bing.com" in url`：rewards.bing.com 也包含该子串，
+    会把 Rewards 页面误判成 Bing 页，导致找不到搜索框。
+    """
+    try:
+        host = (urlparse(url or "").netloc or "").lower()
+    except Exception:
+        return False
+    return host in _BING_HOSTS
+
+
+async def _wait_bing_search_ready(page, *, timeout_ms: int = 12000) -> bool:
+    """等 Bing 页可用：搜索框已出现，或结果列表已渲染。"""
+    try:
+        await page.wait_for_selector(
+            "#sb_form_q, li.b_algo, #b_results", state="attached", timeout=timeout_ms
+        )
+        return True
+    except Exception:
+        return False
+
+
+async def _wait_bing_results(page, *, timeout_ms: int = 20000) -> bool:
+    """等 Enter 提交后真正落到搜索结果页：URL 变了、且结果容器出现。
+
+    只等 `#sb_form_q` 是不够的——提交前首页就有这个搜索框，
+    会立刻命中从而把“还没搜成”误判成成功。
+    """
+    deadline = time.monotonic() + max(3.0, timeout_ms / 1000.0)
+    while time.monotonic() < deadline:
+        try:
+            url = page.url or ""
+        except Exception:
+            url = ""
+        if _is_bing_search_page(url) and "/search" in url:
+            try:
+                await page.wait_for_selector(
+                    "li.b_algo, #b_results", state="attached", timeout=4000
+                )
+                return True
+            except Exception:
+                pass
+        await page.wait_for_timeout(400)
+    return False
+
+
+async def _ensure_bing_search_ready(page) -> bool:
+    """确保停在可搜索的 Bing 页；Rewards/其他站点的页面会先跳回首页。"""
+    if _is_bing_search_page(page.url or "") and await _wait_bing_search_ready(
+        page, timeout_ms=2500
+    ):
+        return True
+    try:
+        await page.goto("https://www.bing.com", wait_until="commit", timeout=12000)
+    except Exception:
+        pass
+    if await _wait_bing_search_ready(page, timeout_ms=8000):
+        return True
+    # 首屏没起来（骨架/错误页），给一次重新加载的机会
+    try:
+        await page.reload(wait_until="commit", timeout=12000)
+    except Exception:
+        return False
+    return await _wait_bing_search_ready(page, timeout_ms=8000)
+
+
+async def _goto_bing_search(page, query: str, *, timeout_ms: int = 20000) -> bool:
+    """打开搜索页，对“导航超时但页面其实已跳过去”的情况保持容忍。"""
+    search_url = f"https://www.bing.com/search?q={quote_plus(query)}"
+    try:
+        # commit：不等待资源加载完成，避免 Bing 重定向（cn.bing.com）时干等 domcontentloaded
+        await page.goto(search_url, wait_until="commit", timeout=timeout_ms)
+    except Exception:
+        # 超时也可能已经跳过去了，交给下面的结果判断
+        pass
+    try:
+        await page.wait_for_load_state(DOMCONTENTLOADED, timeout=12000)
+    except Exception:
+        pass
+    return await _wait_bing_results(page, timeout_ms=12000)
+
+
 async def _perform_bing_search_like_human(page, query: str) -> bool:
     """对齐 userscript：在搜索框输入并提交，而不是每次直接跳转 search?q=。"""
     try:
-        # 确保在 Bing 上（有时搜索过程中会跳去别的域）
-        if "bing.com" not in (page.url or ""):
-            await page.goto("https://www.bing.com", wait_until=DOMCONTENTLOADED)
+        # 上一步的面板刷新可能把页面带到 rewards.bing.com/earn，需要先回 Bing 首页
+        if not await _ensure_bing_search_ready(page):
+            return False
 
         await _maybe_accept_bing_dialogs(page)
         await _human_type_into_search_box(page, query)
 
         # userscript 本质上是 form submit / click go；这里用 Enter 提交
         await page.keyboard.press("Enter")
-        await page.wait_for_load_state(DOMCONTENTLOADED, timeout=20000)
-        return True
+        return await _wait_bing_results(page, timeout_ms=20000)
     except Exception:
         return False
 
@@ -2099,7 +2186,6 @@ async def run_rewards_auto_search(page, context, device_type: str):
 
     for i in range(1, remaining + 1):
         query = generate_random_query()
-        search_url = f"https://www.bing.com/search?q={quote_plus(query)}"
 
         try:
             status_text = f"搜索中... 关键词: {query}"
@@ -2119,7 +2205,8 @@ async def run_rewards_auto_search(page, context, device_type: str):
             ok = False
             search_coro = _perform_bing_search_like_human(page, query)
             try:
-                ok = await asyncio.wait_for(search_coro, timeout=25)
+                # 内部各步已各自超时；这里只做兜底，不要设太紧，否则会打断正常慢加载
+                ok = await asyncio.wait_for(search_coro, timeout=75)
             except asyncio.TimeoutError:
                 status_text = "搜索超时，刷新页面重试"
                 _render_console_dashboard(
@@ -2134,7 +2221,7 @@ async def run_rewards_auto_search(page, context, device_type: str):
                     first_paint=first_paint,
                 )
                 try:
-                    await page.goto("https://www.bing.com", wait_until=DOMCONTENTLOADED, timeout=20000)
+                    await page.goto("https://www.bing.com", wait_until="commit", timeout=20000)
                 except Exception:
                     pass
                 ok = False
@@ -2142,7 +2229,7 @@ async def run_rewards_auto_search(page, context, device_type: str):
                 ok = False
 
             if not ok:
-                await page.goto(search_url, wait_until=DOMCONTENTLOADED)
+                await _goto_bing_search(page, query)
 
             # 轻量随机交互：滚动/偶尔点开一个结果再返回
             await _maybe_human_scroll(page)
@@ -2162,7 +2249,7 @@ async def run_rewards_auto_search(page, context, device_type: str):
                 first_paint=first_paint,
             )
             try:
-                await page.goto("https://www.bing.com", wait_until=DOMCONTENTLOADED)
+                await page.goto("https://www.bing.com", wait_until="commit", timeout=20000)
             except Exception:
                 pass
 
