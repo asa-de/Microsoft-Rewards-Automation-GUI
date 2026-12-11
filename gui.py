@@ -245,6 +245,7 @@ class RewardsGUI(QtWidgets.QMainWindow):
     status_signal = QtCore.pyqtSignal(str, str)        # (text, color)
     dashboard_signal = QtCore.pyqtSignal(dict, object)  # (dashboard data dict, account_name)
     refresh_accounts_signal = QtCore.pyqtSignal()      # 刷新账号列表
+    refresh_state_signal = QtCore.pyqtSignal(bool)     # (是否刷新中)
 
 
     def __init__(self):
@@ -274,6 +275,11 @@ class RewardsGUI(QtWidgets.QMainWindow):
         self.dashboard_texts: Dict[str, dict] = {}
         # 正在后台拉取仪表盘的账号，避免重复启动浏览器
         self._dashboard_fetching: set[str] = set()
+        # 拉取期间又被手动刷新：等当前这轮结束后再补拉一次
+        self._dashboard_refetch: set[str] = set()
+        # 手动刷新尚未出结果的账号，用于「刷新中…」状态
+        self._refresh_pending: set[str] = set()
+        self._refresh_busy: bool = False
 
         # 配置与设备选择
         self.config_path = Path("Assets/config.json")
@@ -339,6 +345,7 @@ class RewardsGUI(QtWidgets.QMainWindow):
 
         # 按钮区
         self.btn_refresh = QtWidgets.QPushButton("刷新账号")
+        self.btn_refresh.setToolTip("重新读取账号列表并刷新面板数据")
         self.btn_add_account = QtWidgets.QPushButton("添加账号")
         self.btn_add_account.setToolTip("在弹出的浏览器中完成登录后自动保存")
         self.btn_delete_account = QtWidgets.QPushButton("删除账号")
@@ -415,6 +422,7 @@ class RewardsGUI(QtWidgets.QMainWindow):
         self.status_signal.connect(self.update_status)
         self.dashboard_signal.connect(self._update_dashboard_data)
         self.refresh_accounts_signal.connect(self.refresh_accounts)
+        self.refresh_state_signal.connect(self._set_refresh_busy)
         
         # UI 控件事件
         self.cb_headless.toggled.connect(self._on_headless_changed)
@@ -809,7 +817,11 @@ class RewardsGUI(QtWidgets.QMainWindow):
         # 仅在手动刷新时清空面板缓存；任务启停触发的列表刷新要保留仪表盘，避免点「开始」后数据闪空
         if reload_dashboard and prev:
             self.dashboard_texts.pop(prev, None)
-            self._dashboard_fetching.discard(prev)
+            # 正在拉取时不要清掉「拉取中」标记：否则连点刷新会并发开多个浏览器拉同一账号。
+            # 改为排队，等当前这轮结束再补拉一次。
+            if prev in self._dashboard_fetching:
+                self._dashboard_refetch.add(prev)
+            self._refresh_pending.add(prev)
 
         # 启动/刷新时顺带清理历史重复账号文件
         try:
@@ -859,6 +871,13 @@ class RewardsGUI(QtWidgets.QMainWindow):
             if item:
                 cookie_path = Path(item.data(QtCore.Qt.ItemDataRole.UserRole))
                 self._ensure_dashboard_for_account(cookie_path.stem, cookie_path)
+
+        # 手动刷新但没真正进入拉取（如 cookie 缺失）：别一直停在「刷新中」
+        if reload_dashboard and prev:
+            if prev not in self._dashboard_fetching:
+                self._refresh_pending.discard(prev)
+                self._dashboard_refetch.discard(prev)
+            self._update_refresh_busy()
 
     # endregion
 
@@ -921,11 +940,11 @@ class RewardsGUI(QtWidgets.QMainWindow):
         cookie_path = Path(current.data(QtCore.Qt.ItemDataRole.UserRole))
         self._ensure_dashboard_for_account(cookie_path.stem, cookie_path)
 
-    def _ensure_dashboard_for_account(self, account_name: str, cookie_path: Path):
+    def _ensure_dashboard_for_account(self, account_name: str, cookie_path: Path, *, force: bool = False):
         """选中账号后若还没有面板数据，则后台拉取一次 Rewards 信息。"""
         if not account_name or not cookie_path:
             return
-        if account_name in self.dashboard_texts:
+        if not force and account_name in self.dashboard_texts:
             return
         if account_name in self._dashboard_fetching:
             return
@@ -947,6 +966,16 @@ class RewardsGUI(QtWidgets.QMainWindow):
             self.log_signal.emit(f"加载面板失败: {e}", "ERROR")
         finally:
             self._dashboard_fetching.discard(account_name)
+            # 拉取期间被要求刷新：立刻补一轮，期间保持「刷新中」
+            need_refetch = account_name in self._dashboard_refetch
+            self._dashboard_refetch.discard(account_name)
+            if need_refetch:
+                # 排队的那一轮必须强制拉取：当前这轮刚写入的面板数据不能挡住它
+                self._ensure_dashboard_for_account(account_name, cookie_path, force=True)
+                need_refetch = account_name in self._dashboard_fetching
+            if not need_refetch:
+                self._refresh_pending.discard(account_name)
+            self.refresh_state_signal.emit(bool(self._refresh_pending))
 
     async def _fetch_dashboard_async(self, account_name: str, cookie_path: Path):
         async with async_playwright() as p:
@@ -1597,7 +1626,7 @@ class RewardsGUI(QtWidgets.QMainWindow):
     # 统一控制按钮状态，贴近旧版 GUI 的交互逻辑
     def _set_buttons_enabled(self, *, idle: bool):
         # idle=True 表示没有任务在运行
-        self.btn_refresh.setEnabled(True)  # 刷新账号始终可用
+        self.btn_refresh.setEnabled(not self._refresh_busy)  # 刷新中禁用，避免并发重复刷新
         self.btn_add_account.setEnabled(True)  # 添加账号始终可用（运行时也可添加）
         self.btn_delete_account.setEnabled(idle)  # 删除账号仅空闲时可用
         self.btn_start.setEnabled(True)  # 开始按钮始终可用（可运行其他账号）
@@ -1605,6 +1634,23 @@ class RewardsGUI(QtWidgets.QMainWindow):
         # 停止按钮仅在非 idle 时可用
         self.btn_stop.setEnabled(not idle)
         self.btn_stop_all.setEnabled(not idle)
+
+    def _set_refresh_busy(self, busy: bool):
+        """刷新进行中：按钮改文案并禁用，给出明确状态反馈。"""
+        was_busy = self._refresh_busy
+        self._refresh_busy = bool(busy)
+        self.btn_refresh.setText("刷新中…" if self._refresh_busy else "刷新账号")
+        self.btn_refresh.setToolTip(
+            "正在拉取账号面板数据…" if self._refresh_busy else "重新读取账号列表并刷新面板数据"
+        )
+        self.btn_refresh.setEnabled(not self._refresh_busy)
+        if self._refresh_busy and not was_busy:
+            self.update_status("正在刷新账号…", "blue")
+        elif was_busy and not self._refresh_busy:
+            self.update_status("账号已刷新", "green")
+
+    def _update_refresh_busy(self):
+        self._set_refresh_busy(bool(self._refresh_pending))
 
     def _recompute_account_status(self, account_name: str) -> None:
         """根据当前运行线程，更新指定账号的状态文本。"""
