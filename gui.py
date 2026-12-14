@@ -246,7 +246,8 @@ class RewardsGUI(QtWidgets.QMainWindow):
     status_signal = QtCore.pyqtSignal(str, str)        # (text, color)
     dashboard_signal = QtCore.pyqtSignal(dict, object)  # (dashboard data dict, account_name)
     refresh_accounts_signal = QtCore.pyqtSignal()      # 刷新账号列表
-    refresh_state_signal = QtCore.pyqtSignal(bool)     # (是否刷新中)
+    refresh_state_signal = QtCore.pyqtSignal(str)      # (账号名) 该账号刷新状态变化
+    session_state_signal = QtCore.pyqtSignal(str, bool, str)  # (账号, api是否可用, 说明)
 
 
     def __init__(self):
@@ -278,9 +279,11 @@ class RewardsGUI(QtWidgets.QMainWindow):
         self._dashboard_fetching: set[str] = set()
         # 拉取期间又被手动刷新：等当前这轮结束后再补拉一次
         self._dashboard_refetch: set[str] = set()
-        # 手动刷新尚未出结果的账号，用于「刷新中…」状态
+        # 手动刷新尚未出结果的账号（按账号独立，互不阻塞）
         self._refresh_pending: set[str] = set()
-        self._refresh_busy: bool = False
+        # 页面抓取也拿不到可用会话时，才标「需重新登录」
+        self._session_invalid: set[str] = set()
+        self._session_invalid_reason: Dict[str, str] = {}
 
         # 配置与设备选择
         self.config_path = Path("Assets/config.json")
@@ -423,7 +426,8 @@ class RewardsGUI(QtWidgets.QMainWindow):
         self.status_signal.connect(self.update_status)
         self.dashboard_signal.connect(self._update_dashboard_data)
         self.refresh_accounts_signal.connect(self.refresh_accounts)
-        self.refresh_state_signal.connect(self._set_refresh_busy)
+        self.refresh_state_signal.connect(self._on_account_refresh_state)
+        self.session_state_signal.connect(self._on_account_session_state)
         
         # UI 控件事件
         self.cb_headless.toggled.connect(self._on_headless_changed)
@@ -506,20 +510,6 @@ class RewardsGUI(QtWidgets.QMainWindow):
         names = {c.get("name") for c in cookies}
         return bool(names & self._AUTH_COOKIE_NAMES)
 
-    async def _userinfo_indicates_login(self, context, page=None) -> bool:
-        try:
-            userinfo = await fetch_rewards_userinfo(context, timeout_ms=8000, page=page)
-            dashboard = userinfo.get("dashboard") or userinfo
-            user_status = (dashboard or {}).get("userStatus") or {}
-            return (
-                user_status.get("availablePoints") is not None
-                or bool(user_status.get("isRewardsUser"))
-                or bool(userinfo.get("isRewardsUser"))
-                or bool(user_status.get("ePuid"))
-            )
-        except Exception:
-            return False
-
     def _is_rewards_home_url(self, url: str) -> bool:
         u = url or ""
         if "rewards.bing.com" not in u:
@@ -571,12 +561,8 @@ class RewardsGUI(QtWidgets.QMainWindow):
         return False
 
     async def _is_rewards_logged_in(self, page, context) -> bool:
-        """综合 URL / DOM / Cookie / API 判断是否已登录。"""
-        if await self._userinfo_indicates_login(context):
-            return True
-        if await self._page_looks_logged_in(page):
-            return True
-        return False
+        """综合 URL / DOM 判断是否已登录（不再依赖已废弃的 getuserinfo）。"""
+        return await self._page_looks_logged_in(page)
 
     async def _add_account_async(self):
         """登录并保存cookie（异步版本）"""
@@ -631,14 +617,22 @@ class RewardsGUI(QtWidgets.QMainWindow):
                         self.log_signal.emit(f"等待登录中… 当前页面: {status_url or '(空白)'}", "INFO")
                         last_status_log = now
 
-                    # 已有登录 Cookie 但还停在登录域/非 Rewards 时，主动拉回 Rewards
+                    on_login = self._is_login_host(status_url) or any(
+                        self._is_login_host(u) for u in urls
+                    )
+
+                    # 绝不要在 login.live.com / microsoftonline 上强行 goto：
+                    # 登录流程里会先落下半成品 Cookie，旧逻辑一检测到就跳 Rewards，
+                    # 又被重定向回登录页，表现为「登录界面一直刷新」。
                     if (
                         not navigated_after_auth
+                        and not on_login
                         and await self._has_auth_cookies(context)
-                        and (self._is_login_host(status_url) or "rewards.bing.com" not in status_url)
+                        and "rewards.bing.com" not in status_url
+                        and (not status_url or status_url == "about:blank" or "bing.com" in status_url)
                     ):
                         try:
-                            self.log_signal.emit("检测到登录 Cookie，正在跳转到 Rewards...", "INFO")
+                            self.log_signal.emit("登录完成迹象出现，正在打开 Rewards...", "INFO")
                             await current.goto(
                                 "https://rewards.bing.com/",
                                 wait_until=DOMCONTENTLOADED,
@@ -650,24 +644,45 @@ class RewardsGUI(QtWidgets.QMainWindow):
                             self.log_signal.emit(f"跳转 Rewards 失败: {e}", "WARN")
 
                     ok = False
-                    # 1) 页面内 API（真实 Cookie）成功
-                    if now - last_api_probe >= 4:
+                    # 1) 已进入 Rewards 主页且页面出现积分文案
+                    if (not on_login) and now - last_api_probe >= 6:
                         last_api_probe = now
                         for pg in pages:
-                            if self._is_rewards_home_url(getattr(pg, "url", "") or ""):
-                                if await self._userinfo_indicates_login(context, page=pg):
-                                    current = pg
-                                    ok = True
-                                    break
+                            try:
+                                pg_url = getattr(pg, "url", "") or ""
+                            except Exception:
+                                continue
+                            if not self._is_rewards_home_url(pg_url):
+                                continue
                             if await self._page_looks_logged_in(pg):
                                 current = pg
+                                ok = True
+                                break
 
-                    # 2) 已稳定停留在 Rewards 主页：直接采用当前浏览器 Cookie（按你的要求）
-                    on_rewards = any(self._is_rewards_home_url(u) for u in urls)
-                    if on_rewards:
+                    # 2) 稳定停留在 Rewards 主页且页面已出现积分文案（仅 URL 不够）
+                    page_ready = False
+                    on_rewards = False
+                    for pg in pages:
+                        try:
+                            pg_url = getattr(pg, "url", "") or ""
+                        except Exception:
+                            continue
+                        if self._is_login_host(pg_url):
+                            continue
+                        if not self._is_rewards_home_url(pg_url):
+                            continue
+                        on_rewards = True
+                        if await self._page_looks_logged_in(pg):
+                            page_ready = True
+                            current = pg
+                            break
+                    if on_rewards and page_ready:
                         if stable_since is None:
                             stable_since = now
-                            self.log_signal.emit("已进入 Rewards 页面，确认停留后保存 Cookie...", "INFO")
+                            self.log_signal.emit(
+                                "已进入 Rewards 且检测到积分页面，确认停留后保存 Cookie...",
+                                "INFO",
+                            )
                         elif now - stable_since >= 5:
                             ok = True
                     else:
@@ -685,7 +700,7 @@ class RewardsGUI(QtWidgets.QMainWindow):
                     return
 
                 self.log_signal.emit("正在保存当前浏览器登录 Cookie...", "INFO")
-                # 保存前先进入 dashboard，确保会话落在可用页面
+                # 保存前先进入 dashboard，并确认能读到可用积分（避免半登录落盘）
                 try:
                     await page.goto(
                         "https://rewards.bing.com/dashboard",
@@ -696,7 +711,50 @@ class RewardsGUI(QtWidgets.QMainWindow):
                 except Exception:
                     pass
 
-                account = await resolve_account_identity(page, context)
+                if not await self._page_looks_logged_in(page):
+                    self.log_signal.emit(
+                        "登录未完成（仍在登录/选帐户页或读不到积分），未保存 Cookie。请完成登录后重试「添加账号」。",
+                        "ERROR",
+                    )
+                    return
+
+                try:
+                    precheck = await fetch_rewards_userinfo(context, timeout_ms=20000, page=page)
+                except Exception as e:
+                    self.log_signal.emit(
+                        f"登录会话校验失败，未保存 Cookie: {e}",
+                        "ERROR",
+                    )
+                    return
+                if not isinstance(precheck, dict) or precheck.get("_session_api_ok") is False:
+                    warn = (
+                        (precheck.get("_auth_warning") if isinstance(precheck, dict) else None)
+                        or "页面读不到可用积分"
+                    )
+                    self.log_signal.emit(
+                        f"登录会话无效，未保存 Cookie：{warn}",
+                        "ERROR",
+                    )
+                    return
+
+                account = await resolve_account_identity(page, context, cookies_dir=cookies_dir)
+                if not account.get("email"):
+                    self.log_signal.emit(
+                        "未能自动识别邮箱，将尽量沿用已有账号文件名；建议确认登录账号是否正确",
+                        "WARN",
+                    )
+                    # 无邮箱且无稳定指纹时，拒绝落到 account_时间戳 半成品
+                    key = str(account.get("key") or "")
+                    name = str(account.get("name") or "")
+                    if (not key.startswith("email:") and not key.startswith("anon:")) or (
+                        name.startswith("account_") and "@" not in name
+                    ):
+                        self.log_signal.emit(
+                            "无法识别账号身份（无邮箱/无稳定 Cookie 指纹），未保存。请在登录完成后重试。",
+                            "ERROR",
+                        )
+                        return
+
                 cookie_file, removed = await save_account_session(context, cookies_dir, account)
                 account_name = cookie_file.stem
                 self.log_signal.emit(f"会话已保存: {account_name}", "SUCCESS")
@@ -705,9 +763,9 @@ class RewardsGUI(QtWidgets.QMainWindow):
                     self.log_signal.emit(f"已合并同账号重复项: {names}", "INFO")
                 self._prefer_account_on_refresh = account_name
 
-                # 面板数据尽量刷新；失败也不回滚已保存的 Cookie
+                # 用保存前已校验过的面板数据直接渲染
                 try:
-                    userinfo_ok = await fetch_rewards_userinfo(context, timeout_ms=20000, page=page)
+                    userinfo_ok = precheck
                     stats = compute_remaining_searches(userinfo_ok, "windows")
                     remaining = stats.get("remaining_searches", 0)
                     self._render_dashboard(
@@ -716,12 +774,10 @@ class RewardsGUI(QtWidgets.QMainWindow):
                         stats=stats,
                         status_text=f"剩余 {remaining} 次",
                     )
-                    src = userinfo_ok.get("_source") if isinstance(userinfo_ok, dict) else None
-                    suffix = "（页面抓取）" if src == "page_scrape" else ""
-                    self.log_signal.emit(f"已刷新账号面板: {account_name}{suffix}", "SUCCESS")
+                    self.session_state_signal.emit(account_name, True, "")
+                    self.log_signal.emit(f"已刷新账号面板: {account_name}", "SUCCESS")
                 except Exception as e:
                     self.log_signal.emit(f"Cookie 已保存，但面板刷新失败: {e}", "WARN")
-                    # 留给后续选中账号时的后台加载再试一次
                     self.dashboard_texts.pop(account_name, None)
                 
             except Exception as e:
@@ -772,6 +828,8 @@ class RewardsGUI(QtWidgets.QMainWindow):
             if cookie_path.exists():
                 cookie_path.unlink()
             self.account_status.pop(account, None)
+            self._session_invalid.discard(account)
+            self._session_invalid_reason.pop(account, None)
             self.log_signal.emit(f"账号 {account} 已删除。", "SUCCESS")
         except Exception as e:
             self.log_signal.emit(f"删除账号失败: {e}", "ERROR")
@@ -815,14 +873,6 @@ class RewardsGUI(QtWidgets.QMainWindow):
     def refresh_accounts(self, reload_dashboard: bool = False):
         prev = self._prefer_account_on_refresh or self._current_selected_account()
         self._prefer_account_on_refresh = None
-        # 仅在手动刷新时清空面板缓存；任务启停触发的列表刷新要保留仪表盘，避免点「开始」后数据闪空
-        if reload_dashboard and prev:
-            self.dashboard_texts.pop(prev, None)
-            # 正在拉取时不要清掉「拉取中」标记：否则连点刷新会并发开多个浏览器拉同一账号。
-            # 改为排队，等当前这轮结束再补拉一次。
-            if prev in self._dashboard_fetching:
-                self._dashboard_refetch.add(prev)
-            self._refresh_pending.add(prev)
 
         # 启动/刷新时顺带清理历史重复账号文件
         try:
@@ -835,12 +885,26 @@ class RewardsGUI(QtWidgets.QMainWindow):
         except Exception:
             pass
 
-        self.accounts_list.clear()
         try:
             # 与原始逻辑保持一致：内部自动从可写目录/资源目录查找
             files = get_cookie_files()
         except Exception:
             files = sorted(self.cookies_dir.glob("*.json"))
+
+        # 手动刷新：每个账号独立进入「刷新中」，可并行拉取，互不锁按钮
+        refresh_targets: list[tuple[str, Path]] = []
+        if reload_dashboard:
+            for f in files:
+                name = f.stem
+                self.dashboard_texts.pop(name, None)
+                self._refresh_pending.add(name)
+                if name in self._dashboard_fetching:
+                    # 该账号正在拉：排队补一轮，不要另开浏览器
+                    self._dashboard_refetch.add(name)
+                else:
+                    refresh_targets.append((name, f))
+
+        self.accounts_list.clear()
         selected_row = 0
         for idx, f in enumerate(files):
             # 统一计算/同步状态
@@ -852,33 +916,33 @@ class RewardsGUI(QtWidgets.QMainWindow):
             item = QtWidgets.QListWidgetItem(label)
             item.setData(QtCore.Qt.ItemDataRole.UserRole, str(f))
             item.setData(QtCore.Qt.ItemDataRole.UserRole + 1, f.stem)
-            # 状态文本
-            tip = status
-            key = meta.get("key")
-            if key:
-                tip = f"{status}\n{key}"
-            if tip:
-                item.setToolTip(str(tip))
-                # 运行中使用轻微绿色高亮
-                if "运行中" in status:
-                    item.setForeground(QtGui.QBrush(QtGui.QColor("#2e7d32")))
+            item.setData(QtCore.Qt.ItemDataRole.UserRole + 2, label)  # 原始显示名
+            self._decorate_account_item(item, f.stem, status=status, meta=meta)
             self.accounts_list.addItem(item)
             if prev and (f.stem == prev or label == prev):
                 selected_row = idx
 
         if self.accounts_list.count() > 0:
             self.accounts_list.setCurrentRow(selected_row)
+
+        if reload_dashboard:
+            # 并行启动各账号拉取；已在拉取中的账号只排队
+            for name, path in refresh_targets:
+                self._ensure_dashboard_for_account(name, path, force=True)
+            # 若某个账号 cookie 缺失导致没进 fetching，清掉它的 pending
+            for f in files:
+                name = f.stem
+                if name in self._refresh_pending and name not in self._dashboard_fetching and name not in self._dashboard_refetch:
+                    self._refresh_pending.discard(name)
+                self.refresh_state_signal.emit(name)
+            self._sync_refresh_button()
+        else:
+            # 非手动刷新：只保证当前选中账号有面板数据
             item = self.accounts_list.currentItem()
             if item:
                 cookie_path = Path(item.data(QtCore.Qt.ItemDataRole.UserRole))
                 self._ensure_dashboard_for_account(cookie_path.stem, cookie_path)
-
-        # 手动刷新但没真正进入拉取（如 cookie 缺失）：别一直停在「刷新中」
-        if reload_dashboard and prev:
-            if prev not in self._dashboard_fetching:
-                self._refresh_pending.discard(prev)
-                self._dashboard_refetch.discard(prev)
-            self._update_refresh_busy()
+            self._sync_refresh_button()
 
     # endregion
 
@@ -936,10 +1000,119 @@ class RewardsGUI(QtWidgets.QMainWindow):
 
     def _on_account_selection_changed(self, current, _previous):
         self._show_dashboard_for_selected()
+        self._sync_refresh_button()
         if not current:
             return
         cookie_path = Path(current.data(QtCore.Qt.ItemDataRole.UserRole))
         self._ensure_dashboard_for_account(cookie_path.stem, cookie_path)
+
+    def _account_is_refreshing(self, account_name: Optional[str]) -> bool:
+        if not account_name:
+            return False
+        return account_name in self._dashboard_fetching or account_name in self._refresh_pending
+
+    def _find_account_item(self, account_name: str) -> Optional[QtWidgets.QListWidgetItem]:
+        for i in range(self.accounts_list.count()):
+            item = self.accounts_list.item(i)
+            if not item:
+                continue
+            stem = item.data(QtCore.Qt.ItemDataRole.UserRole + 1)
+            if stem == account_name:
+                return item
+        return None
+
+    def _decorate_account_item(
+        self,
+        item: QtWidgets.QListWidgetItem,
+        account_name: str,
+        *,
+        status: Optional[str] = None,
+        meta: Optional[dict] = None,
+    ) -> None:
+        """按「运行中 / 刷新中 / 需重新登录」独立装饰每个账号条目。"""
+        base_label = item.data(QtCore.Qt.ItemDataRole.UserRole + 2)
+        if not base_label:
+            base_label = account_name
+            item.setData(QtCore.Qt.ItemDataRole.UserRole + 2, base_label)
+
+        if status is None:
+            status = self.account_status.get(account_name) or "空闲"
+        refreshing = self._account_is_refreshing(account_name)
+        session_bad = account_name in self._session_invalid
+
+        tip_parts = [str(status)]
+        if session_bad:
+            tip_parts.append(
+                self._session_invalid_reason.get(account_name)
+                or "会话已失效，请重新登录该账号"
+            )
+        if refreshing:
+            tip_parts.append("面板刷新中…")
+        if meta is None:
+            try:
+                path = item.data(QtCore.Qt.ItemDataRole.UserRole)
+                meta = read_account_meta(Path(path)) if path else {}
+            except Exception:
+                meta = {}
+        key = (meta or {}).get("key")
+        if key:
+            tip_parts.append(str(key))
+        item.setToolTip("\n".join(tip_parts))
+
+        if refreshing:
+            item.setText(f"{base_label}  · 刷新中")
+            item.setForeground(QtGui.QBrush(QtGui.QColor("#1565c0")))
+        elif session_bad:
+            item.setText(f"{base_label}  · 需重新登录")
+            item.setForeground(QtGui.QBrush(QtGui.QColor("#c62828")))
+        else:
+            item.setText(str(base_label))
+            if "运行中" in str(status):
+                item.setForeground(QtGui.QBrush(QtGui.QColor("#2e7d32")))
+            else:
+                item.setForeground(QtGui.QBrush())
+
+    def _on_account_session_state(self, account_name: str, api_ok: bool, reason: str):
+        """更新账号会话有效性：失效则列表标红并提示重新登录。"""
+        if not account_name:
+            return
+        if api_ok:
+            self._session_invalid.discard(account_name)
+            self._session_invalid_reason.pop(account_name, None)
+        else:
+            self._session_invalid.add(account_name)
+            if reason:
+                self._session_invalid_reason[account_name] = reason
+        item = self._find_account_item(account_name)
+        if item:
+            self._decorate_account_item(item, account_name)
+
+    def _on_account_refresh_state(self, account_name: str):
+        """某个账号刷新状态变化：只更新该账号条目 + 当前选中账号的按钮文案。"""
+        item = self._find_account_item(account_name)
+        if item:
+            self._decorate_account_item(item, account_name)
+        self._sync_refresh_button()
+        current = self._current_selected_account()
+        if account_name == current:
+            if self._account_is_refreshing(account_name):
+                self.update_status(f"正在刷新 {account_name}…", "blue")
+            elif account_name in self._session_invalid:
+                self.update_status(f"{account_name} 会话失效，请重新登录", "red")
+            else:
+                self.update_status(f"{account_name} 已刷新", "green")
+
+    def _sync_refresh_button(self):
+        """按钮状态跟随「当前选中账号」，不因其他账号刷新而被全局锁死。"""
+        current = self._current_selected_account()
+        busy = self._account_is_refreshing(current)
+        self.btn_refresh.setText("刷新中…" if busy else "刷新账号")
+        if busy:
+            self.btn_refresh.setToolTip(f"{current} 正在拉取面板；可切换到其他账号继续刷新")
+        else:
+            self.btn_refresh.setToolTip("重新读取账号列表并刷新当前账号面板数据")
+        # 始终可点：当前账号刷新中则排队补拉；其他账号互不影响
+        self.btn_refresh.setEnabled(True)
 
     def _ensure_dashboard_for_account(self, account_name: str, cookie_path: Path, *, force: bool = False):
         """选中账号后若还没有面板数据，则后台拉取一次 Rewards 信息。"""
@@ -952,6 +1125,7 @@ class RewardsGUI(QtWidgets.QMainWindow):
         if not cookie_path.exists():
             return
         self._dashboard_fetching.add(account_name)
+        self.refresh_state_signal.emit(account_name)
         self.log_signal.emit(f"正在加载账号面板数据: {account_name}", "INFO")
         th = threading.Thread(
             target=self._run_dashboard_fetch_thread,
@@ -967,7 +1141,7 @@ class RewardsGUI(QtWidgets.QMainWindow):
             self.log_signal.emit(f"加载面板失败: {e}", "ERROR")
         finally:
             self._dashboard_fetching.discard(account_name)
-            # 拉取期间被要求刷新：立刻补一轮，期间保持「刷新中」
+            # 拉取期间被要求刷新：立刻补一轮（仅该账号）
             need_refetch = account_name in self._dashboard_refetch
             self._dashboard_refetch.discard(account_name)
             if need_refetch:
@@ -976,7 +1150,7 @@ class RewardsGUI(QtWidgets.QMainWindow):
                 need_refetch = account_name in self._dashboard_fetching
             if not need_refetch:
                 self._refresh_pending.discard(account_name)
-            self.refresh_state_signal.emit(bool(self._refresh_pending))
+            self.refresh_state_signal.emit(account_name)
 
     async def _fetch_dashboard_async(self, account_name: str, cookie_path: Path):
         async with async_playwright() as p:
@@ -1000,11 +1174,32 @@ class RewardsGUI(QtWidgets.QMainWindow):
                     stats=stats,
                     status_text=f"剩余 {remaining} 次",
                 )
-                src = userinfo.get("_source") if isinstance(userinfo, dict) else None
-                suffix = "（页面抓取）" if src == "page_scrape" else ""
-                self.log_signal.emit(f"面板已更新: {account_name}{suffix}", "SUCCESS")
+                api_ok = userinfo.get("_session_api_ok") if isinstance(userinfo, dict) else None
+                warn = (userinfo.get("_auth_warning") if isinstance(userinfo, dict) else None) or ""
+                if api_ok is False:
+                    self.session_state_signal.emit(account_name, False, str(warn))
+                    self.log_signal.emit(
+                        f"{account_name} 会话失效：{warn or '请重新登录该账号'}",
+                        "WARN",
+                    )
+                    self.log_signal.emit(f"面板已更新: {account_name}（会话失效）", "WARN")
+                else:
+                    self.session_state_signal.emit(account_name, True, "")
+                    self.log_signal.emit(f"面板已更新: {account_name}", "SUCCESS")
             except Exception as e:
-                self.log_signal.emit(f"无法获取面板数据: {e}", "ERROR")
+                msg = str(e)
+                if "会话已失效" in msg or "重新登录" in msg or "未能解析可用积分" in msg:
+                    self.session_state_signal.emit(
+                        account_name,
+                        False,
+                        "Rewards 会话已失效，请重新登录该账号",
+                    )
+                    self.log_signal.emit(
+                        f"{account_name} 会话已失效，请重新登录该账号: {e}",
+                        "ERROR",
+                    )
+                else:
+                    self.log_signal.emit(f"无法获取面板数据: {e}", "ERROR")
             finally:
                 try:
                     await browser.close()
@@ -1246,6 +1441,13 @@ class RewardsGUI(QtWidgets.QMainWindow):
 
     async def _execute_single_account(self, cookie_file: Path, device_type: str, task_name: str):
         prefix = f"[{cookie_file.stem}] "
+        account_name = cookie_file.stem
+        if account_name in self._session_invalid:
+            reason = self._session_invalid_reason.get(account_name) or "会话已失效"
+            self.log_signal.emit(
+                f"{prefix}警告：该账号会话失效（{reason}），任务进度可能记不上，建议先重新登录",
+                "WARN",
+            )
         ua_value = USER_AGENTS[device_type]
         user_agent = ua_value() if callable(ua_value) else ua_value
         self.log_signal.emit(f"{prefix}启动浏览器，设备: {device_type}", "INFO")
@@ -1284,8 +1486,28 @@ class RewardsGUI(QtWidgets.QMainWindow):
         try:
             userinfo = await fetch_rewards_userinfo(context, page=page)
             stats = compute_remaining_searches(userinfo, device_type)
+            if account_name and isinstance(userinfo, dict):
+                api_ok = userinfo.get("_session_api_ok")
+                warn = userinfo.get("_auth_warning") or ""
+                if api_ok is False:
+                    self.session_state_signal.emit(account_name, False, str(warn))
+                    self.log_signal.emit(
+                        f"{prefix}会话失效：{warn or '请重新登录该账号'}",
+                        "WARN",
+                    )
+                else:
+                    # True / None（页面抓取成功）都清掉「需重新登录」
+                    self.session_state_signal.emit(account_name, True, "")
         except Exception as e:
             self.log_signal.emit(f"{prefix}无法获取 Rewards 数据: {e}", "WARN")
+            if account_name and (
+                "会话已失效" in str(e)
+                or "重新登录" in str(e)
+                or "未能解析可用积分" in str(e)
+            ):
+                self.session_state_signal.emit(
+                    account_name, False, "Rewards 会话已失效，请重新登录该账号"
+                )
             userinfo = None
             stats = {
                 "remaining_searches": 0,
@@ -1434,14 +1656,19 @@ class RewardsGUI(QtWidgets.QMainWindow):
                     except Exception:
                         pass
 
-                # 执行完一次搜索后，实时获取最新剩余次数
+                # 执行完一次搜索后更新剩余次数：
+                # 1) 先本地 -1，避免面板抓取一直返回同一错误值导致无限搜
+                # 2) 实时刷新只允许「下降」或「清零」，禁止把剩余次数又抬回去
+                current_remaining = max(0, current_remaining - 1)
                 try:
                     userinfo_live = await fetch_rewards_userinfo(context, page=page)
                     stats_live = compute_remaining_searches(userinfo_live, device_type)
-                    current_remaining = stats_live.get("remaining_searches", current_remaining)
+                    live_remaining = int(stats_live.get("remaining_searches") or 0)
                     total = stats_live.get("total_searches", total)
                     userinfo = userinfo_live
                     stats = stats_live
+                    if live_remaining < current_remaining:
+                        current_remaining = live_remaining
                     safety_cap = max(safety_cap, max(total, current_remaining, 30) * 3)
                     self._render_dashboard(
                         account_name=account_name,
@@ -1452,7 +1679,6 @@ class RewardsGUI(QtWidgets.QMainWindow):
                         search_total=None,
                     )
                 except Exception:
-                    current_remaining = max(0, current_remaining - 1)
                     self._render_dashboard(
                         account_name=account_name,
                         userinfo=userinfo,
@@ -1630,7 +1856,7 @@ class RewardsGUI(QtWidgets.QMainWindow):
     # 统一控制按钮状态，贴近旧版 GUI 的交互逻辑
     def _set_buttons_enabled(self, *, idle: bool):
         # idle=True 表示没有任务在运行
-        self.btn_refresh.setEnabled(not self._refresh_busy)  # 刷新中禁用，避免并发重复刷新
+        self._sync_refresh_button()  # 刷新按钮按「当前账号」独立状态，不因其他账号锁死
         self.btn_add_account.setEnabled(True)  # 添加账号始终可用（运行时也可添加）
         self.btn_delete_account.setEnabled(idle)  # 删除账号仅空闲时可用
         self.btn_start.setEnabled(True)  # 开始按钮始终可用（可运行其他账号）
@@ -1638,23 +1864,6 @@ class RewardsGUI(QtWidgets.QMainWindow):
         # 停止按钮仅在非 idle 时可用
         self.btn_stop.setEnabled(not idle)
         self.btn_stop_all.setEnabled(not idle)
-
-    def _set_refresh_busy(self, busy: bool):
-        """刷新进行中：按钮改文案并禁用，给出明确状态反馈。"""
-        was_busy = self._refresh_busy
-        self._refresh_busy = bool(busy)
-        self.btn_refresh.setText("刷新中…" if self._refresh_busy else "刷新账号")
-        self.btn_refresh.setToolTip(
-            "正在拉取账号面板数据…" if self._refresh_busy else "重新读取账号列表并刷新面板数据"
-        )
-        self.btn_refresh.setEnabled(not self._refresh_busy)
-        if self._refresh_busy and not was_busy:
-            self.update_status("正在刷新账号…", "blue")
-        elif was_busy and not self._refresh_busy:
-            self.update_status("账号已刷新", "green")
-
-    def _update_refresh_busy(self):
-        self._set_refresh_busy(bool(self._refresh_pending))
 
     def _recompute_account_status(self, account_name: str) -> None:
         """根据当前运行线程，更新指定账号的状态文本。"""

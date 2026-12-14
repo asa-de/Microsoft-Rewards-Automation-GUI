@@ -264,8 +264,6 @@ USER_AGENTS = {
     "windows": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0",
 }
 
-REWARDS_API_URL = "https://rewards.bing.com/api/getuserinfo?type=1&X-Requested-With=XMLHttpRequest"
-
 DASHBOARD_REFRESH_SECONDS = 30
 
 SEARCH_CONFIG = {
@@ -629,73 +627,172 @@ async def save_auth_state(context, path: Path, account: dict | None = None) -> N
     path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-async def resolve_account_identity(page, context) -> dict:
+_JUNK_EMAIL_RE = re.compile(
+    r"(noreply|no-reply|donotreply|privacy|support|example|test|w3\.org|schema\.org|"
+    r"sentry|github|webpack|localhost)",
+    re.I,
+)
+
+
+def _looks_like_user_email(value: str) -> bool:
+    v = (value or "").strip().lower()
+    if not v or "@" not in v or len(v) > 80:
+        return False
+    if _JUNK_EMAIL_RE.search(v):
+        return False
+    if v.endswith((".png", ".jpg", ".jpeg", ".gif", ".js", ".css", ".svg")):
+        return False
+    return True
+
+
+def _is_generated_account_name(name: str) -> bool:
+    n = (name or "").strip()
+    return bool(
+        re.match(r"^(account|user)_\d{8}_\d{6}$", n)
+        or re.match(r"^user_[0-9a-f]{6,}$", n, re.I)
+    )
+
+
+async def resolve_account_identity(page, context, cookies_dir: Path | None = None) -> dict:
     """解析展示名 + 稳定去重 key。
 
-    优先邮箱；其次页面名；再退到 Cookie 指纹。不再默认用纯时间戳做主名，避免同账号多条。
+    优先邮箱；其次已有会话文件名；再退到 Cookie 指纹。
+    避免解析失败时落到 account_时间戳，把原邮箱账号「改名」。
     """
     display_name = None
     email = None
 
-    # 1) 页面可见邮箱/文案
-    try:
-        scraped = await page.evaluate(
-            """() => {
-              const body = (document.body && document.body.innerText) || '';
-              const html = document.documentElement ? document.documentElement.innerHTML : '';
-              const emailRe = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}/ig;
-              const emails = [];
-              for (const src of [body, html]) {
-                const found = src.match(emailRe) || [];
-                for (const e of found) {
-                  const low = e.toLowerCase();
-                  if (low.endsWith('.png') || low.endsWith('.jpg') || low.endsWith('.js')) continue;
-                  if (!emails.includes(low)) emails.push(low);
-                }
-              }
-              return { emails, title: document.title || '' };
-            }"""
-        )
-        emails = scraped.get("emails") or []
-        if emails:
-            email = str(emails[0]).strip()
-            display_name = email
-    except Exception:
-        pass
+    async def _scrape_emails_from_page(p) -> list[str]:
+        try:
+            scraped = await p.evaluate(
+                """() => {
+                  const body = (document.body && document.body.innerText) || '';
+                  const html = document.documentElement ? document.documentElement.innerHTML : '';
+                  const emailRe = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}/ig;
+                  const emails = [];
+                  for (const src of [body, html]) {
+                    const found = src.match(emailRe) || [];
+                    for (const e of found) {
+                      const low = String(e || '').toLowerCase();
+                      if (!low || emails.includes(low)) continue;
+                      emails.push(low);
+                    }
+                  }
+                  return emails;
+                }"""
+            )
+        except Exception:
+            return []
+        out = []
+        for e in scraped or []:
+            s = str(e).lower()
+            if _looks_like_user_email(s) and s not in out:
+                out.append(s)
+        return out
 
-    # 2) 旧版 Me Control
-    if not display_name:
+    # 1) 当前页可见邮箱
+    for e in await _scrape_emails_from_page(page):
+        email = e
+        display_name = e
+        break
+
+    # 2) Me Control / 展开头像
+    if not email:
         for sel in (
             "#mectrl_currentAccount_secondary",
             "#mectrl_currentAccount_primary",
             "#mectrl_name",
+            "button#mectrl_main_trigger",
+            "#mectrl_main_trigger",
         ):
             try:
                 el = await page.query_selector(sel)
                 if not el:
                     continue
+                if "trigger" in sel:
+                    try:
+                        await el.click(timeout=1500)
+                        await page.wait_for_timeout(800)
+                    except Exception:
+                        pass
+                    for e in await _scrape_emails_from_page(page):
+                        email = e
+                        display_name = e
+                        break
+                    if email:
+                        break
+                    continue
                 text = (await el.text_content() or "").strip()
-                if text:
-                    display_name = text
-                    if "@" in text:
-                        email = text
+                if text and _looks_like_user_email(text):
+                    email = text.lower()
+                    display_name = email
                     break
+                if text and not display_name:
+                    display_name = text
             except Exception:
                 continue
 
-    # 3) Cookie 指纹（稳定去重）
+    # 3) 仍无邮箱：去 account.microsoft.com 再刮一次
+    if not email:
+        try:
+            await page.goto(
+                "https://account.microsoft.com/",
+                wait_until="domcontentloaded",
+                timeout=25000,
+            )
+            await page.wait_for_timeout(2000)
+            for e in await _scrape_emails_from_page(page):
+                email = e
+                display_name = e
+                break
+            try:
+                await page.goto(
+                    "https://rewards.bing.com/dashboard",
+                    wait_until="domcontentloaded",
+                    timeout=25000,
+                )
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    # 4) Cookie 指纹
     try:
         cookies = await context.cookies()
     except Exception:
         cookies = []
-    identity_key = None
-    if email:
-        identity_key = f"email:{email.lower()}"
-    if not identity_key:
-        identity_key = cookie_identity_key(cookies)
+    identity_key = f"email:{email.lower()}" if email else cookie_identity_key(cookies)
+
+    # 5) 指纹对上已有文件时，沿用原邮箱名（重新登录最关键）
+    if cookies_dir and identity_key:
+        try:
+            for p in find_account_files_by_identity(Path(cookies_dir), identity_key):
+                meta = read_account_meta(p)
+                stem = p.stem
+                meta_email = meta.get("email") if isinstance(meta.get("email"), str) else None
+                if meta_email and _looks_like_user_email(meta_email):
+                    email = meta_email.lower()
+                    display_name = email
+                    identity_key = f"email:{email}"
+                    break
+                if "@" in stem and _looks_like_user_email(stem):
+                    email = stem.lower()
+                    display_name = email
+                    identity_key = f"email:{email}"
+                    break
+                if (
+                    not display_name
+                    and meta.get("name")
+                    and not _is_generated_account_name(str(meta.get("name")))
+                ):
+                    display_name = str(meta.get("name"))
+        except Exception:
+            pass
 
     if not display_name and identity_key:
-        if identity_key.startswith("anon:"):
+        if identity_key.startswith("email:"):
+            display_name = identity_key.split(":", 1)[1]
+        elif identity_key.startswith("anon:"):
             display_name = f"user_{identity_key.split(':', 1)[1][:8]}"
         else:
             display_name = f"user_{identity_key.split(':', 1)[-1][:8]}"
@@ -703,7 +800,6 @@ async def resolve_account_identity(page, context) -> dict:
     if not display_name:
         display_name = f"account_{time.strftime('%Y%m%d_%H%M%S')}"
     if not identity_key:
-        # 最后兜底：用展示名，至少同名会覆盖
         identity_key = f"name:{display_name.lower()}"
 
     return {
@@ -729,17 +825,43 @@ async def save_account_session(context, cookies_dir: Path, account: dict) -> tup
 
     target = preferred
     if matches:
-        # 优先覆盖已有同名；否则覆盖最早那个，再改名为新展示名
+        # 优先覆盖已有同名；否则覆盖最早那个
         same_name = [p for p in matches if p.name.lower() == preferred.name.lower()]
         target = same_name[0] if same_name else matches[0]
 
-    # 若目标文件名不是期望展示名，且期望名未被其它账号占用，则改用期望名
-    if target.resolve() != preferred.resolve():
+    # 新名是 account_时间戳，但旧文件已是邮箱：绝不要改名成时间戳
+    if matches and _is_generated_account_name(name):
+        better = None
+        for p in matches:
+            if "@" in p.stem and _looks_like_user_email(p.stem):
+                better = p
+                break
+            meta = read_account_meta(p)
+            meta_name = str(meta.get("name") or "")
+            if meta_name and not _is_generated_account_name(meta_name):
+                better = p
+                name = _sanitize_filename(meta_name)
+                break
+        if better is not None:
+            target = better
+            preferred = target
+
+    # 期望名是更好的邮箱名时，才允许改到 preferred
+    if target.resolve() != preferred.resolve() and not _is_generated_account_name(preferred.stem):
         other_key = account_identity_from_file(preferred) if preferred.exists() else None
         if (not preferred.exists()) or other_key in (None, key):
             target = preferred
 
-    await save_auth_state(context, target, account={"name": name, "key": key})
+    save_name = target.stem if (_is_generated_account_name(name) and "@" in target.stem) else name
+    await save_auth_state(
+        context,
+        target,
+        account={
+            "name": save_name,
+            "key": key,
+            "email": account.get("email"),
+        },
+    )
 
     removed: list[Path] = []
     for p in find_account_files_by_identity(cookies_dir, key):
@@ -751,8 +873,6 @@ async def save_account_session(context, cookies_dir: Path, account: dict) -> tup
         except Exception:
             continue
 
-    # 同名但指纹读不到的旧时间戳文件：若内容 identity 对得上已处理；
-    # 额外清理：保存后若 preferred 之外仍有同 key，上面已删。
     return target, removed
 
 
@@ -848,6 +968,7 @@ async def scrape_earn_page_progress(page, *, force: bool = False) -> dict:
         "pointsPending": 0,
         "streaks": [],
         "stamps": {"current": None, "total": None, "reward": None},
+        "todayPoints": None,
     }
     try:
         cur = ""
@@ -1190,15 +1311,21 @@ async def scrape_earn_page_progress(page, *, force: bool = False) -> dict:
                 if (!stamps.total) stamps.total = expect;
               }
 
-              return { pending, done, pointsPending, streaks, stamps };
+              const todayPts = (() => {
+                const m = body.match(/今日积分\\s*([\\d,]+)/);
+                return m ? Number(String(m[1]).replace(/,/g, '')) : null;
+              })();
+              return { pending, done, pointsPending, streaks, stamps, todayPoints: todayPts };
             }"""
         ) or {}
+        today_pts = earn_extra.get("todayPoints")
         result = {
             "pending": int(earn_extra.get("pending") or 0),
             "done": int(earn_extra.get("done") or 0),
             "pointsPending": int(earn_extra.get("pointsPending") or 0),
             "streaks": _normalize_streaks(earn_extra.get("streaks")),
             "stamps": _normalize_stamps(earn_extra.get("stamps")),
+            "todayPoints": int(today_pts) if isinstance(today_pts, (int, float)) else None,
         }
         has_progress = bool(result["streaks"]) or result["stamps"].get("current") is not None
         if has_progress:
@@ -1213,52 +1340,6 @@ async def scrape_earn_page_progress(page, *, force: bool = False) -> dict:
         if cached is not None and _earn_progress_cache.get("ver") == _EARN_PROGRESS_VER:
             return cached
     return result
-
-
-def _merge_earn_progress_into_userinfo(userinfo: dict, earn: dict) -> dict:
-    if not isinstance(userinfo, dict):
-        userinfo = {}
-    progress = userinfo.get("_progress")
-    if not isinstance(progress, dict):
-        progress = {}
-        userinfo["_progress"] = progress
-
-    streaks = earn.get("streaks") or []
-    stamps = earn.get("stamps") or {}
-    if streaks:
-        progress["streaks"] = streaks
-    if isinstance(stamps, dict) and (
-        stamps.get("current") is not None
-        or stamps.get("total") is not None
-        or stamps.get("reward") is not None
-    ):
-        progress["stamps"] = stamps
-
-    routine_pending = int(earn.get("pending") or 0)
-    routine_done = int(earn.get("done") or 0)
-    if "routine_done" not in progress:
-        progress["routine_done"] = routine_done
-        progress["routine_total"] = routine_pending + routine_done
-    return userinfo
-
-
-async def _attach_earn_progress(page, userinfo: dict) -> dict:
-    if page is None:
-        return userinfo
-    try:
-        earn = await scrape_earn_page_progress(page, force=False)
-        streaks = earn.get("streaks") or []
-        stamps = earn.get("stamps") or {}
-        need_retry = False
-        if not any(s.get("id") == "edge" and s.get("day") is not None for s in streaks):
-            need_retry = True
-        if stamps.get("current") is None and stamps.get("total"):
-            need_retry = True
-        if need_retry:
-            earn = await scrape_earn_page_progress(page, force=True)
-        return _merge_earn_progress_into_userinfo(userinfo, earn)
-    except Exception:
-        return userinfo
 
 
 _PASSKEY_SKIP_LABELS = (
@@ -1330,7 +1411,7 @@ async def _click_passkey_skip(page) -> bool:
 async def ensure_rewards_session(page, *, timeout_ms: int = 45000) -> str:
     """打开 Rewards 并越过 OAuth / Passkey「设置密钥」中断，落到已登录仪表盘。
 
-    近年微软常在进 Rewards 前弹出 fido/create；不点「取消」时 getuserinfo 会 401，
+    近年微软常在进 Rewards 前弹出 fido/create；不点「取消」时页面会话不完整，
     且 scrape 的 evaluate 会被导航打断（Execution context was destroyed）。
     """
     deadline = time.monotonic() + max(5.0, timeout_ms / 1000.0)
@@ -1411,96 +1492,75 @@ async def ensure_rewards_session(page, *, timeout_ms: int = 45000) -> str:
     return last_url
 
 
-async def fetch_rewards_userinfo(context, *, timeout_ms: int = 15000, page=None):
-    """从 Rewards API 拉取用户信息（使用当前 context 的 Cookie 身份）。
+def _mark_session_failed(userinfo: dict, *, detail: str = "") -> dict:
+    """页面拿不到有效积分/会话时，标需重新登录。"""
+    if not isinstance(userinfo, dict):
+        userinfo = {}
+    userinfo["_session_api_ok"] = False
+    userinfo["_auth_warning"] = (
+        "会话已失效：无法从 Rewards 页面读取积分，请重新登录该账号"
+        + (f"（{detail}）" if detail else "")
+    )
+    return userinfo
 
-    优先走页面内 fetch（带上浏览器真实 Cookie，含分区 Cookie），
-    避免 context.request 出现“页面已登录但 API 401”的情况。
+
+def _scrape_has_usable_session(userinfo: dict) -> bool:
+    """页面抓取结果是否表明已登录且可用。"""
+    if not isinstance(userinfo, dict):
+        return False
+    dashboard = userinfo.get("dashboard") or {}
+    user_status = dashboard.get("userStatus") or {}
+    if user_status.get("availablePoints") is not None:
+        return True
+    if user_status.get("isRewardsUser") or userinfo.get("isRewardsUser"):
+        return True
+    return False
+
+
+async def fetch_rewards_userinfo(context, *, timeout_ms: int = 15000, page=None):
+    """从 Rewards 页面抓取用户信息。
+
+    旧版 `/api/getuserinfo` 已废弃（网关固定 401），统一走 DOM/RSC 页面抓取。
+    未传入 page 时会临时开页抓取，不打断调用方已有页面。
+
+    返回值额外字段：
+    - `_session_api_ok=True`：页面抓取成功
+    - `_session_api_ok=False`：页面也读不到可用会话（需重新登录）
+    - `_auth_warning`：给人看的失效说明
+    - `_source=page_scrape`
     """
-    if page is not None:
+    owns_page = False
+    work_page = page
+    if work_page is None:
+        work_page = await context.new_page()
+        owns_page = True
+
+    try:
         try:
             await ensure_rewards_session(
-                page, timeout_ms=min(max(timeout_ms, 15000) * 2, 60000)
+                work_page, timeout_ms=min(max(timeout_ms, 15000) * 2, 60000)
             )
         except RuntimeError:
             raise
         except Exception:
             pass
 
-        page_err = None
-        try:
-            data = await page.evaluate(
-                """async () => {
-                    const ts = Date.now();
-                    const url = `https://rewards.bing.com/api/getuserinfo?type=1&X-Requested-With=XMLHttpRequest&_=${ts}`;
-                    const resp = await fetch(url, {
-                        method: 'GET',
-                        credentials: 'include',
-                        headers: {
-                            'X-Requested-With': 'XMLHttpRequest',
-                            'Accept': 'application/json, text/plain, */*',
-                        },
-                    });
-                    if (!resp.ok) {
-                        throw new Error(`${resp.status} ${resp.statusText}`);
-                    }
-                    return await resp.json();
-                }"""
+        data = await scrape_rewards_userinfo_from_page(work_page)
+        if not isinstance(data, dict) or not _scrape_has_usable_session(data):
+            return _mark_session_failed(
+                data if isinstance(data, dict) else {},
+                detail="页面未解析到可用积分",
             )
-            if isinstance(data, dict):
-                return await _attach_earn_progress(page, data)
-            raise RuntimeError("Rewards API 返回了非 JSON 对象")
-        except Exception as e:
-            # 回退到 context.request
-            page_err = e
-    else:
-        page_err = None
-
-    timestamp = int(time.time() * 1000)
-    url = f"{REWARDS_API_URL}&_={timestamp}"
-
-    try:
-        resp = await context.request.get(
-            url,
-            headers={
-                "X-Requested-With": "XMLHttpRequest",
-                "Referer": "https://rewards.bing.com/",
-                "Accept": "application/json, text/plain, */*",
-            },
-            timeout=timeout_ms,
-        )
-    except Exception as e:
-        detail = f"{e}"
-        if page_err is not None:
-            detail = f"page_fetch={page_err}; request={e}"
-        # 请求超时/连接被导向 /Signin 时，页面本身可能仍可用：同样回退到 DOM 抓取
-        if page is not None:
+        data["_session_api_ok"] = True
+        data.pop("_auth_warning", None)
+        data.pop("_api_note", None)
+        return data
+    finally:
+        if owns_page and work_page is not None:
             try:
-                return await scrape_rewards_userinfo_from_page(page)
-            except Exception as scrape_err:
-                raise RuntimeError(
-                    f"Rewards API 请求超时/失败: {detail}; scrape={scrape_err}"
-                ) from scrape_err
-        raise RuntimeError(f"Rewards API 请求超时/失败: {detail}") from e
-
-    if not resp.ok:
-        detail = f"{resp.status} {resp.status_text}"
-        if page_err is not None:
-            detail = f"page_fetch={page_err}; request={detail}"
-        # 新版 Rewards（Next.js）常对 getuserinfo 返回 401，但页面本身已登录；
-        # 有 page 时回退到 DOM/RSC 抓取，避免面板空白。
-        if page is not None and resp.status in (401, 403, 404):
-            try:
-                return await scrape_rewards_userinfo_from_page(page)
-            except Exception as scrape_err:
-                raise RuntimeError(
-                    f"Rewards API 请求失败: {detail}; scrape={scrape_err}"
-                ) from scrape_err
-        raise RuntimeError(f"Rewards API 请求失败: {detail}")
-    data = await resp.json()
-    if isinstance(data, dict):
-        return await _attach_earn_progress(page, data)
-    return data
+                await work_page.close()
+            except Exception:
+                pass
 
 
 def _parse_balance_level_from_html(html: str) -> tuple[int | None, int | None]:
@@ -1515,7 +1575,7 @@ def _parse_balance_level_from_html(html: str) -> tuple[int | None, int | None]:
 
 
 async def scrape_rewards_userinfo_from_page(page) -> dict:
-    """从新版 Rewards 页面抓取积分信息，构造与旧 getuserinfo 近似的结构。"""
+    """从 Rewards 页面抓取积分信息，构造面板/搜索逻辑所需的数据结构。"""
     # 先越过 Passkey/OAuth，再统一落到 dashboard 并重试等待前端渲染
     try:
         await ensure_rewards_session(page, timeout_ms=45000)
@@ -1645,8 +1705,31 @@ async def scrape_rewards_userinfo_from_page(page) -> dict:
                     body.match(/可用积分[^\\d]{0,40}([\\d,]{2,})/) ||
                     body.match(/([\\d,]{2,})\\s*兑换/);
                   const levelMatch = body.match(/金牌会员|银牌会员|会员/);
-                  const searchBlock = body.match(/必应[\\s\\S]{0,80}?搜索:\\s*(\\d+)\\s*\\/\\s*(\\d+)[\\s\\S]{0,40}?(\\d{1,4})/);
-                  const searchMatch = searchBlock || body.match(/搜索:\\s*(\\d+)\\s*\\/\\s*(\\d+)/);
+                  // PC 搜索进度：绝不能拿「连续打卡」里的「搜索: 0/1」当配额，
+                  // 否则剩余次数会永远卡在错误值上，搜索循环停不下来。
+                  let searchBlock = null;
+                  let searchMatch = null;
+                  let searchReliable = false;
+                  const pcSearchRe = /(?:电脑搜索|PC\\s*搜索|桌面搜索|电脑\\s*搜索)[^\\n\\r]{0,48}?(\\d+)\\s*\\/\\s*(\\d+)/i;
+                  const pcHit = body.match(pcSearchRe);
+                  if (pcHit) {
+                    searchMatch = pcHit;
+                    searchReliable = true;
+                    const near = body.slice(pcHit.index || 0, (pcHit.index || 0) + 80);
+                    const pts = near.match(/(\\d{1,4})\\s*(?:积分|points?)/i);
+                    if (pts) searchBlock = [pcHit[0], pcHit[1], pcHit[2], pts[1]];
+                  } else {
+                    // 裸「搜索: x/y」仅在不处于连续打卡上下文时采用
+                    const bareRe = /搜索:\\s*(\\d+)\\s*\\/\\s*(\\d+)/g;
+                    let m;
+                    while ((m = bareRe.exec(body)) !== null) {
+                      const ctx = body.slice(Math.max(0, m.index - 48), m.index + m[0].length + 24);
+                      if (/连续打卡|第\\s*\\d+\\s*天\\s*\\/|共\\s*\\d+\\s*天/.test(ctx)) continue;
+                      searchMatch = m;
+                      searchReliable = true;
+                      break;
+                    }
+                  }
                   const activityBlock = body.match(/每日活动[\\s\\S]{0,80}?活动:\\s*(\\d+)\\s*\\/\\s*(\\d+)[\\s\\S]{0,40}?(\\d{1,4})/);
                   const activityMatch = activityBlock || body.match(/活动:\\s*(\\d+)\\s*\\/\\s*(\\d+)/);
                   const todayPointsMatch = body.match(/今日积分\\s*([\\d,]+)/);
@@ -1662,6 +1745,7 @@ async def scrape_rewards_userinfo_from_page(page) -> dict:
                     searchDone: searchMatch ? Number(searchMatch[1]) : null,
                     searchTotal: searchMatch ? Number(searchMatch[2]) : null,
                     searchPoints: searchBlock ? num(searchBlock[3]) : null,
+                    searchReliable: !!searchReliable,
                     activityDone: activityMatch ? Number(activityMatch[1]) : null,
                     activityTotal: activityMatch ? Number(activityMatch[2]) : null,
                     activityPoints: activityBlock ? num(activityBlock[3]) : null,
@@ -1711,6 +1795,9 @@ async def scrape_rewards_userinfo_from_page(page) -> dict:
         }
         earn_streaks = earn_extra.get("streaks") or []
         earn_stamps = earn_extra.get("stamps") or earn_stamps
+        # 「今日积分」只在赚取页，首页抓不到；这里补上
+        if isinstance(earn_extra.get("todayPoints"), int):
+            scraped["todayPoints"] = earn_extra["todayPoints"]
     except Exception:
         pass
 
@@ -1718,8 +1805,13 @@ async def scrape_rewards_userinfo_from_page(page) -> dict:
     if not scraped.get("levelText") and level_num is not None:
         level_name = {1: "会员", 2: "银牌会员", 3: "金牌会员"}.get(level_num, f"Level{level_num}")
 
+    search_reliable = bool(scraped.get("searchReliable"))
     search_done = scraped.get("searchDone") if isinstance(scraped.get("searchDone"), int) else 0
     search_total = scraped.get("searchTotal") if isinstance(scraped.get("searchTotal"), int) else 0
+    if not search_reliable:
+        # 页面没有真正的 PC 搜索进度时，不要沿用被误匹配的值
+        search_done = 0
+        search_total = 0
     activity_done = scraped.get("activityDone") if isinstance(scraped.get("activityDone"), int) else 0
     activity_total = scraped.get("activityTotal") if isinstance(scraped.get("activityTotal"), int) else 0
 
@@ -1733,10 +1825,34 @@ async def scrape_rewards_userinfo_from_page(page) -> dict:
     routine_points_pending = int((earn_routine or {}).get("pointsPending") or 0)
     routine_total = routine_pending + routine_done
 
+    # 无 PC 搜索进度时：用「必应搜索连续打卡」当日目标（通常 0/1）作为次数配额，
+    # 并标记 search_count_mode，避免再按 points_per_search=3 把 1 次夸大成 2 次。
+    search_count_mode = False
+    if not search_reliable or search_total <= 0:
+        for s in earn_streaks or []:
+            if not isinstance(s, dict):
+                continue
+            if s.get("id") != "bing_search" and s.get("name") not in ("搜索", "必应搜索"):
+                continue
+            goal_cur = s.get("goal_cur")
+            goal_max = s.get("goal_max")
+            if isinstance(goal_max, int) and goal_max > 0:
+                search_done = int(goal_cur or 0)
+                search_total = int(goal_max)
+                search_count_mode = True
+                search_reliable = True
+                break
+    elif search_total > 0:
+        # 仪表盘「必应 / 搜索: 0/1 / 6」这类也是次数配额，不是旧版 30 分 PC 搜索条
+        search_count_mode = True
+
     points_per_search = int(SEARCH_CONFIG.get("points_per_search") or 3)
-    search_points_max = scraped.get("searchPoints")
+    search_points_max = None if search_count_mode else (
+        scraped.get("searchPoints") if search_reliable else None
+    )
     if not isinstance(search_points_max, int):
-        search_points_max = max(0, search_total) * points_per_search
+        # count_mode 下用「次数」当积分单位，保证 ceil(points/3) 不会夸大
+        search_points_max = max(0, search_total) * (1 if search_count_mode else points_per_search)
     search_points_cur = 0
     if search_total > 0:
         search_points_cur = int(round(search_points_max * (search_done / search_total)))
@@ -1807,6 +1923,8 @@ async def scrape_rewards_userinfo_from_page(page) -> dict:
         "_progress": _build_scrape_progress(
             search_done=search_done,
             search_total=search_total,
+            search_count_mode=search_count_mode,
+            search_reliable=search_reliable,
             activity_done=activity_done,
             activity_total=activity_total,
             daily_set_done=daily_set_done,
@@ -1830,6 +1948,8 @@ def _build_scrape_progress(**kw) -> dict:
     progress = {
         "search_done": kw["search_done"],
         "search_total": kw["search_total"],
+        "search_count_mode": bool(kw.get("search_count_mode")),
+        "search_reliable": bool(kw.get("search_reliable")),
         "activity_done": kw["activity_done"],
         "activity_total": kw["activity_total"],
         "daily_set_done": kw["daily_set_done"],
@@ -1872,6 +1992,9 @@ def compute_remaining_searches(userinfo: dict, device_type: str) -> dict:
     dashboard = userinfo.get("dashboard") or userinfo
     user_status = (dashboard or {}).get("userStatus") or {}
     counters = user_status.get("counters") or {}
+    progress = userinfo.get("_progress") if isinstance(userinfo, dict) else None
+    if not isinstance(progress, dict):
+        progress = {}
 
     pc_current, pc_max = _sum_counter_points(counters.get("pcSearch") or [])
     mobile_current, mobile_max = _sum_counter_points(counters.get("mobileSearch") or [])
@@ -1884,6 +2007,24 @@ def compute_remaining_searches(userinfo: dict, device_type: str) -> dict:
         current_points = mobile_current
         max_points = mobile_max
         device_label = "手机"
+
+    # 页面抓取只有「次数」配额（例如连续打卡当日 0/1）时，直接按次数算，
+    # 不要再除以 points_per_search=3，否则 1 次会被算成 2 次且永远降不下去。
+    if progress.get("search_count_mode") and device_type == "windows":
+        done = int(progress.get("search_done") or 0)
+        total = int(progress.get("search_total") or 0)
+        remaining_searches = max(0, total - done)
+        return {
+            "device_label": device_label,
+            "pc": {"current": done, "max": total},
+            "mobile": {"current": mobile_current, "max": mobile_max},
+            "current_points": done,
+            "max_points": total,
+            "remaining_points": remaining_searches,
+            "remaining_searches": int(remaining_searches),
+            "total_searches": int(total),
+            "count_mode": True,
+        }
 
     # 若 counters 完全为空（无法获取数据），就用一个保守的兜底值
     # 但如果 counters 存在但 max_points 为 0，说明该设备不需要做任务，保持为 0
@@ -2487,7 +2628,7 @@ async def login_and_save():
                 print(f"\n错误: Rewards API 不可用，未保存会话: {e}")
                 return
 
-            account = await resolve_account_identity(page, context)
+            account = await resolve_account_identity(page, context, cookies_dir=cookies_dir)
             cookie_file, removed = await save_account_session(context, cookies_dir, account)
             print(f"会话已保存到: {cookie_file}")
             if removed:
