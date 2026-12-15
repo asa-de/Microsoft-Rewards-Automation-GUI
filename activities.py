@@ -11,7 +11,11 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from playwright.async_api import Page, BrowserContext
 
-from main import DOMCONTENTLOADED, ensure_rewards_session
+from main import (
+    DOMCONTENTLOADED,
+    ensure_rewards_session,
+    is_rewards_probe_page,
+)
 
 LogFn = Callable[[str], None]
 StopFn = Callable[[], bool]
@@ -33,21 +37,41 @@ async def _sleep(ms_min: int = 800, ms_max: int = 1800) -> None:
     await asyncio.sleep(random.uniform(ms_min, ms_max) / 1000.0)
 
 
+def _non_probe_pages(context: BrowserContext) -> list[Page]:
+    return [
+        p
+        for p in context.pages
+        if not p.is_closed() and not is_rewards_probe_page(p)
+    ]
+
+
 async def _close_extra_pages(context: BrowserContext, keep: Page) -> Page:
     pages = [p for p in context.pages if not p.is_closed()]
+    # 周期刷新的探针页绝不能当 keep：探针关掉后会把任务页关光
+    if keep is None or keep.is_closed() or is_rewards_probe_page(keep):
+        non_probe = _non_probe_pages(context)
+        if non_probe:
+            keep = non_probe[-1]
     for p in pages:
-        if p != keep:
-            try:
-                await p.close()
-            except Exception:
-                pass
-    if keep.is_closed():
+        if p == keep:
+            continue
+        try:
+            await p.close()
+        except Exception:
+            pass
+    if keep is None or keep.is_closed():
+        non_probe = _non_probe_pages(context)
+        if non_probe:
+            return non_probe[-1]
         pages = [p for p in context.pages if not p.is_closed()]
         return pages[-1] if pages else keep
     return keep
 
 
 async def _latest_page(context: BrowserContext, fallback: Page) -> Page:
+    non_probe = _non_probe_pages(context)
+    if non_probe:
+        return non_probe[-1]
     pages = [p for p in context.pages if not p.is_closed()]
     return pages[-1] if pages else fallback
 

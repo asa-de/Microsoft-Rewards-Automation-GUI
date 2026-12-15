@@ -1517,11 +1517,30 @@ def _scrape_has_usable_session(userinfo: dict) -> bool:
     return False
 
 
+# 临时探针页：活动逻辑的 _close_extra_pages 绝不能把它们当成「主页面」保留，
+# 否则探针关闭后任务页会被一并关光。
+_REWARDS_PROBE_PAGES: "weakref.WeakSet[object]" = weakref.WeakSet()
+
+
+def mark_rewards_probe_page(page) -> None:
+    try:
+        _REWARDS_PROBE_PAGES.add(page)
+    except Exception:
+        pass
+
+
+def is_rewards_probe_page(page) -> bool:
+    try:
+        return page in _REWARDS_PROBE_PAGES
+    except Exception:
+        return False
+
+
 async def fetch_rewards_userinfo(context, *, timeout_ms: int = 15000, page=None):
     """从 Rewards 页面抓取用户信息。
 
     旧版 `/api/getuserinfo` 已废弃（网关固定 401），统一走 DOM/RSC 页面抓取。
-    未传入 page 时会临时开页抓取，不打断调用方已有页面。
+    未传入 page 时会临时开页抓取；该页会标记为 probe，避免与每日活动关页逻辑打架。
 
     返回值额外字段：
     - `_session_api_ok=True`：页面抓取成功
@@ -1533,6 +1552,7 @@ async def fetch_rewards_userinfo(context, *, timeout_ms: int = 15000, page=None)
     work_page = page
     if work_page is None:
         work_page = await context.new_page()
+        mark_rewards_probe_page(work_page)
         owns_page = True
 
     try:
@@ -2182,10 +2202,21 @@ def _render_console_dashboard(text: str, *, use_ansi: bool, first_paint: bool) -
 
 
 async def console_dashboard_refresh_loop(context, device_type: str, state: dict):
-    """定时刷新 Rewards 数据，供控制台仪表盘显示。"""
+    """定时刷新 Rewards 数据，供控制台仪表盘显示。
+
+    使用独立 context，避免与主任务页的关页逻辑冲突。
+    """
     while True:
+        probe_ctx = None
         try:
-            userinfo = await fetch_rewards_userinfo(context)
+            browser = getattr(context, "browser", None)
+            if browser is None or not browser.is_connected():
+                state["error"] = "browser closed"
+                break
+            probe_ctx = await browser.new_context(
+                storage_state=await context.storage_state()
+            )
+            userinfo = await fetch_rewards_userinfo(probe_ctx, timeout_ms=20000)
             stats = compute_remaining_searches(userinfo, device_type)
             state["userinfo"] = userinfo
             state["stats"] = stats
@@ -2193,6 +2224,12 @@ async def console_dashboard_refresh_loop(context, device_type: str, state: dict)
             state["last_fetch_ts"] = time.time()
         except Exception as e:
             state["error"] = str(e)
+        finally:
+            if probe_ctx is not None:
+                try:
+                    await probe_ctx.close()
+                except Exception:
+                    pass
 
         await asyncio.sleep(DASHBOARD_REFRESH_SECONDS)
 

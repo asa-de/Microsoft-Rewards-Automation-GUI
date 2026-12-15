@@ -33,6 +33,7 @@ from main import (
     load_auth_state,
     resolve_account_identity,
     save_account_session,
+    is_rewards_probe_page,
     dedupe_account_files,
     read_account_meta,
 )
@@ -349,7 +350,7 @@ class RewardsGUI(QtWidgets.QMainWindow):
 
         # 按钮区
         self.btn_refresh = QtWidgets.QPushButton("刷新账号")
-        self.btn_refresh.setToolTip("重新读取账号列表并刷新面板数据")
+        self.btn_refresh.setToolTip("重新读取账号列表，并只刷新当前选中账号的面板数据")
         self.btn_add_account = QtWidgets.QPushButton("添加账号")
         self.btn_add_account.setToolTip("在弹出的浏览器中完成登录后自动保存")
         self.btn_delete_account = QtWidgets.QPushButton("删除账号")
@@ -891,18 +892,19 @@ class RewardsGUI(QtWidgets.QMainWindow):
         except Exception:
             files = sorted(self.cookies_dir.glob("*.json"))
 
-        # 手动刷新：每个账号独立进入「刷新中」，可并行拉取，互不锁按钮
-        refresh_targets: list[tuple[str, Path]] = []
-        if reload_dashboard:
+        # 手动刷新：只刷新当前选中（或偏好）账号，不联动其它账号
+        refresh_target: Optional[tuple[str, Path]] = None
+        if reload_dashboard and prev:
             for f in files:
-                name = f.stem
-                self.dashboard_texts.pop(name, None)
-                self._refresh_pending.add(name)
-                if name in self._dashboard_fetching:
-                    # 该账号正在拉：排队补一轮，不要另开浏览器
-                    self._dashboard_refetch.add(name)
-                else:
-                    refresh_targets.append((name, f))
+                if f.stem == prev:
+                    name = f.stem
+                    self.dashboard_texts.pop(name, None)
+                    self._refresh_pending.add(name)
+                    if name in self._dashboard_fetching:
+                        self._dashboard_refetch.add(name)
+                    else:
+                        refresh_target = (name, f)
+                    break
 
         self.accounts_list.clear()
         selected_row = 0
@@ -926,15 +928,20 @@ class RewardsGUI(QtWidgets.QMainWindow):
             self.accounts_list.setCurrentRow(selected_row)
 
         if reload_dashboard:
-            # 并行启动各账号拉取；已在拉取中的账号只排队
-            for name, path in refresh_targets:
+            if refresh_target is not None:
+                name, path = refresh_target
                 self._ensure_dashboard_for_account(name, path, force=True)
-            # 若某个账号 cookie 缺失导致没进 fetching，清掉它的 pending
-            for f in files:
-                name = f.stem
-                if name in self._refresh_pending and name not in self._dashboard_fetching and name not in self._dashboard_refetch:
+                if (
+                    name in self._refresh_pending
+                    and name not in self._dashboard_fetching
+                    and name not in self._dashboard_refetch
+                ):
                     self._refresh_pending.discard(name)
                 self.refresh_state_signal.emit(name)
+            elif prev:
+                self.log_signal.emit(f"未找到账号文件，无法刷新: {prev}", "WARN")
+            else:
+                self.log_signal.emit("请先选择一个账号再刷新", "WARN")
             self._sync_refresh_button()
         else:
             # 非手动刷新：只保证当前选中账号有面板数据
@@ -1304,15 +1311,23 @@ class RewardsGUI(QtWidgets.QMainWindow):
         self.dashboard_signal.emit(data, account_name)
 
     async def _periodic_dashboard_refresh(self, context, device_type: str, account_name: Optional[str], task_name: Optional[str], interval: float = 0.1):
-        """周期性拉取真实 Rewards 数据并刷新仪表盘，仅影响显示，不改变任务执行速度。"""
+        """周期性拉取真实 Rewards 数据并刷新仪表盘，仅影响显示，不改变任务执行速度。
+
+        使用独立 context，避免在任务 context 上开探针页，与每日活动的关页逻辑打架。
+        """
         while True:
             if self._should_stop(task_name, account_name):
                 break
+            probe_ctx = None
             try:
-                userinfo_live = await fetch_rewards_userinfo(context)
+                browser = getattr(context, "browser", None)
+                if browser is None or not browser.is_connected():
+                    break
+                state = await context.storage_state()
+                probe_ctx = await browser.new_context(storage_state=state)
+                userinfo_live = await fetch_rewards_userinfo(probe_ctx, timeout_ms=20000)
                 stats_live = compute_remaining_searches(userinfo_live, device_type)
                 remaining_live = stats_live.get("remaining_searches", 0)
-                total_live = stats_live.get("total_searches", 0)
 
                 self._render_dashboard(
                     account_name=account_name,
@@ -1323,8 +1338,14 @@ class RewardsGUI(QtWidgets.QMainWindow):
                     search_total=None,
                 )
             except Exception:
-                # 网络/接口失败时忽略，继续下一次
+                # 网络/抓取失败时忽略，继续下一次
                 pass
+            finally:
+                if probe_ctx is not None:
+                    try:
+                        await probe_ctx.close()
+                    except Exception:
+                        pass
             await asyncio.sleep(interval)
 
     # endregion
@@ -1564,11 +1585,36 @@ class RewardsGUI(QtWidgets.QMainWindow):
             except Exception as e:
                 self.log_signal.emit(f"{prefix}每日活动失败: {e}", "WARN")
                 try:
-                    pages = [p for p in context.pages if not p.is_closed()]
+                    browser = getattr(context, "browser", None)
+                    if browser is None or not browser.is_connected():
+                        self.log_signal.emit(
+                            f"{prefix}浏览器已关闭，跳过后续搜索/领取",
+                            "WARN",
+                        )
+                        try:
+                            refresh_task.cancel()
+                        except Exception:
+                            pass
+                        return
+                    pages = [
+                        p
+                        for p in context.pages
+                        if not p.is_closed() and not is_rewards_probe_page(p)
+                    ]
                     if pages:
                         page = pages[-1]
-                except Exception:
-                    pass
+                    else:
+                        page = await context.new_page()
+                except Exception as recover_err:
+                    self.log_signal.emit(
+                        f"{prefix}页面恢复失败，跳过后续步骤: {recover_err}",
+                        "WARN",
+                    )
+                    try:
+                        refresh_task.cancel()
+                    except Exception:
+                        pass
+                    return
 
         # 2.5) 真机必应「应用」签到：先切到当前 cookie 对应已保存账号，再点签入
         if self.enable_adb_bing_app and not _should_stop():
