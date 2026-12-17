@@ -1385,6 +1385,30 @@ def _url_is_auth_flow(url: str) -> bool:
     )
 
 
+def _body_looks_like_interactive_login(body: str) -> bool:
+    """登录域上需要用户动手的页面：验证码/选帐户/输密码等（会话已不能静默续用）。"""
+    b = body or ""
+    return any(
+        m in b
+        for m in (
+            "获取用于登录的代码",
+            "发送验证码",
+            "验证你的身份",
+            "选择帐户",
+            "使用其他帐户",
+            "输入密码",
+            "请输入密码",
+            "Enter password",
+            "Verify your identity",
+            "Send code",
+            "Pick an account",
+            "Use another account",
+            "Create one",
+            "创建帐户",
+        )
+    )
+
+
 async def _click_passkey_skip(page) -> bool:
     for label in _PASSKEY_SKIP_LABELS:
         try:
@@ -1443,7 +1467,13 @@ async def ensure_rewards_session(page, *, timeout_ms: int = 45000) -> str:
             continue
 
         if _url_is_auth_flow(url):
-            # OAuth 中间页：等自动跳转，不要乱点取消
+            # 短暂等自动跳转；若已是验证码/选帐户/密码页，说明会话失效需人手登录
+            try:
+                body = ((await page.inner_text("body", timeout=2500)) or "")[:900]
+            except Exception:
+                body = ""
+            if _body_looks_like_interactive_login(body):
+                raise RuntimeError("Rewards 会话已失效，请重新登录该账号")
             await page.wait_for_timeout(1100)
             continue
 
@@ -1453,14 +1483,14 @@ async def ensure_rewards_session(page, *, timeout_ms: int = 45000) -> str:
             except Exception:
                 pass
             try:
-                body = ((await page.inner_text("body", timeout=3500)) or "")[:500]
+                body = ((await page.inner_text("body", timeout=3500)) or "")[:900]
             except Exception as e:
                 if "destroyed" in str(e).lower() or "navigation" in str(e).lower():
                     await page.wait_for_timeout(900)
                     continue
                 body = ""
 
-            if ("创建帐户" in body and "登录" in body) or (
+            if _body_looks_like_interactive_login(body) or (
                 "Sign in" in body and ("Create one" in body or "Create account" in body)
             ):
                 raise RuntimeError("Rewards 会话已失效，请重新登录该账号")
@@ -1476,6 +1506,10 @@ async def ensure_rewards_session(page, *, timeout_ms: int = 45000) -> str:
 
         await page.wait_for_timeout(900)
 
+    # 超时仍停在登录域：按会话失效处理，避免刷新长时间无反馈
+    if _url_is_auth_flow(last_url):
+        raise RuntimeError("Rewards 会话已失效，请重新登录该账号")
+
     try:
         await page.goto(
             "https://rewards.bing.com/dashboard",
@@ -1487,6 +1521,16 @@ async def ensure_rewards_session(page, *, timeout_ms: int = 45000) -> str:
             await _click_passkey_skip(page)
             await page.wait_for_timeout(1500)
         last_url = page.url or last_url
+        if _url_is_auth_flow(last_url):
+            raise RuntimeError("Rewards 会话已失效，请重新登录该账号")
+        try:
+            body = ((await page.inner_text("body", timeout=2500)) or "")[:900]
+        except Exception:
+            body = ""
+        if _body_looks_like_interactive_login(body):
+            raise RuntimeError("Rewards 会话已失效，请重新登录该账号")
+    except RuntimeError:
+        raise
     except Exception:
         pass
     return last_url

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import re
 import sys
 import threading
 import time
@@ -509,7 +510,16 @@ class RewardsGUI(QtWidgets.QMainWindow):
         except Exception:
             return False
         names = {c.get("name") for c in cookies}
-        return bool(names & self._AUTH_COOKIE_NAMES)
+        # 半登录常见只有 PPLState；要有更实质的会话 Cookie 才算可跳转 Rewards
+        strong = names & {
+            "MSPAuth",
+            "MSPProf",
+            "RPSSecAuth",
+            "WLSSC",
+            "__Host-MSAAUTH",
+            "ANON",
+        }
+        return bool(strong)
 
     def _is_rewards_home_url(self, url: str) -> bool:
         u = url or ""
@@ -521,6 +531,65 @@ class RewardsGUI(QtWidgets.QMainWindow):
         if any(x in u for x in ("/signin", "/auth/login", "/auth/callback")):
             return False
         return True
+
+    @staticmethod
+    def _login_still_needs_credentials(body: str) -> bool:
+        """仍在输邮箱/密码/验证码，此时不能强行跳 Rewards。"""
+        b = body or ""
+        return any(
+            m in b
+            for m in (
+                "获取用于登录的代码",
+                "发送验证码",
+                "输入密码",
+                "请输入密码",
+                "Enter password",
+                "Enter the code",
+                "输入代码",
+                "Email or phone",
+                "输入电子邮件",
+                "输入你的电子邮件",
+                "验证你的身份",
+            )
+        )
+
+    @staticmethod
+    def _is_kmsi_prompt(body: str) -> bool:
+        b = body or ""
+        return ("保持登录" in b) or ("Stay signed in" in b) or ("保持登录状态" in b)
+
+    async def _try_accept_kmsi(self, page) -> bool:
+        """点掉「是否保持登录状态？」以免一直停在 login.live.com。"""
+        for label in ("是", "Yes", "是的"):
+            try:
+                loc = page.get_by_role("button", name=label, exact=True)
+                if await loc.count() > 0 and await loc.first.is_visible():
+                    await loc.first.click(timeout=2000)
+                    return True
+            except Exception:
+                continue
+        try:
+            clicked = await page.evaluate(
+                """() => {
+                  const nodes = [...document.querySelectorAll('button, input[type=submit], [role=button]')];
+                  const hit = nodes.find((el) => /^(是|Yes|是的)$/i.test((el.innerText||el.value||'').trim()));
+                  if (!hit) return false;
+                  hit.click();
+                  return true;
+                }"""
+            )
+            return bool(clicked)
+        except Exception:
+            return False
+
+    async def _page_body_text(self, page, limit: int = 1200) -> str:
+        try:
+            text = await page.evaluate(
+                "() => (document.body && document.body.innerText) || ''"
+            )
+            return (text or "")[:limit]
+        except Exception:
+            return ""
 
     async def _page_looks_logged_in(self, page) -> bool:
         try:
@@ -544,19 +613,36 @@ class RewardsGUI(QtWidgets.QMainWindow):
         for sel in checks:
             try:
                 if await page.query_selector(sel):
+                    # RewardsPortal 壳在未登录错误页也会出现，还要看正文
+                    if sel.startswith("html[data-role-name"):
+                        break
                     return True
             except Exception:
                 continue
 
         try:
-            text = await page.evaluate("() => (document.body && document.body.innerText) || ''")
-            text = text or ""
-            if any(k in text for k in ("可用积分", "Available points", "点数", "Rewards")) and (
-                "登录" not in text[:80]
+            text = await self._page_body_text(page, 2000)
+            if self._login_still_needs_credentials(text):
+                return False
+            markers = (
+                "可用积分",
+                "Available points",
+                "每日任务",
+                "Daily set",
+                "Daily Set",
+                "金牌会员",
+                "银牌会员",
+                "积分赚取",
+                "可领取",
+                "你的进度",
+            )
+            if any(k in text for k in markers):
+                return True
+            # 有「Microsoft Rewards」标题且出现较大积分数
+            if "Microsoft Rewards" in (await page.title() or "") and re.search(
+                r"\b\d{2,3}(?:,\d{3})+\b|\b\d{4,}\b", text or ""
             ):
-                # 粗略判断：页面正文已出现积分相关文案
-                if any(k in text for k in ("可用积分", "Available points", "每日任务", "Daily set")):
-                    return True
+                return True
         except Exception:
             pass
         return False
@@ -587,7 +673,8 @@ class RewardsGUI(QtWidgets.QMainWindow):
                 )
                 
                 self.log_signal.emit(
-                    "请在弹出的 Chrome 中完成登录；进入 Rewards 主页后会直接保存当前 Cookie",
+                    "请在弹出的浏览器中完成登录；若停在「保持登录？」请点「是」。"
+                    "进入 Rewards 积分页后会自动保存 Cookie。",
                     "INFO",
                 )
 
@@ -595,8 +682,8 @@ class RewardsGUI(QtWidgets.QMainWindow):
                 logged_in = False
                 stable_since = None
                 last_status_log = 0.0
-                navigated_after_auth = False
-                last_api_probe = 0.0
+                last_rewards_nav = 0.0
+                announced_ready = False
 
                 while time.time() < deadline:
                     pages = await self._active_pages(context, page)
@@ -618,81 +705,71 @@ class RewardsGUI(QtWidgets.QMainWindow):
                         self.log_signal.emit(f"等待登录中… 当前页面: {status_url or '(空白)'}", "INFO")
                         last_status_log = now
 
-                    on_login = self._is_login_host(status_url) or any(
-                        self._is_login_host(u) for u in urls
-                    )
-
-                    # 绝不要在 login.live.com / microsoftonline 上强行 goto：
-                    # 登录流程里会先落下半成品 Cookie，旧逻辑一检测到就跳 Rewards，
-                    # 又被重定向回登录页，表现为「登录界面一直刷新」。
-                    if (
-                        not navigated_after_auth
-                        and not on_login
-                        and await self._has_auth_cookies(context)
-                        and "rewards.bing.com" not in status_url
-                        and (not status_url or status_url == "about:blank" or "bing.com" in status_url)
-                    ):
-                        try:
-                            self.log_signal.emit("登录完成迹象出现，正在打开 Rewards...", "INFO")
-                            await current.goto(
-                                "https://rewards.bing.com/",
-                                wait_until=DOMCONTENTLOADED,
-                                timeout=60000,
-                            )
-                            navigated_after_auth = True
-                            stable_since = None
-                        except Exception as e:
-                            self.log_signal.emit(f"跳转 Rewards 失败: {e}", "WARN")
-
-                    ok = False
-                    # 1) 已进入 Rewards 主页且页面出现积分文案
-                    if (not on_login) and now - last_api_probe >= 6:
-                        last_api_probe = now
-                        for pg in pages:
-                            try:
-                                pg_url = getattr(pg, "url", "") or ""
-                            except Exception:
-                                continue
-                            if not self._is_rewards_home_url(pg_url):
-                                continue
-                            if await self._page_looks_logged_in(pg):
-                                current = pg
-                                ok = True
-                                break
-
-                    # 2) 稳定停留在 Rewards 主页且页面已出现积分文案（仅 URL 不够）
+                    # 每轮都检查：任一页已是 Rewards 积分页即进入稳定计时（不要隔几秒才查，
+                    # 否则未检查的轮次会把 page_ready 当成 False，计时被反复清零）。
                     page_ready = False
-                    on_rewards = False
                     for pg in pages:
                         try:
                             pg_url = getattr(pg, "url", "") or ""
                         except Exception:
                             continue
-                        if self._is_login_host(pg_url):
-                            continue
                         if not self._is_rewards_home_url(pg_url):
                             continue
-                        on_rewards = True
                         if await self._page_looks_logged_in(pg):
-                            page_ready = True
                             current = pg
+                            page_ready = True
                             break
-                    if on_rewards and page_ready:
+
+                    if page_ready:
                         if stable_since is None:
                             stable_since = now
+                        if not announced_ready:
+                            announced_ready = True
                             self.log_signal.emit(
                                 "已进入 Rewards 且检测到积分页面，确认停留后保存 Cookie...",
                                 "INFO",
                             )
-                        elif now - stable_since >= 5:
-                            ok = True
-                    else:
-                        stable_since = None
+                        if now - stable_since >= 3:
+                            page = current
+                            logged_in = True
+                            break
+                        await asyncio.sleep(0.5)
+                        continue
 
-                    if ok:
-                        page = current
-                        logged_in = True
-                        break
+                    # 尚未就绪：清稳定计时，必要时从登录后落点跳进 Rewards
+                    announced_ready = False
+                    stable_since = None
+
+                    already_on_rewards = any(self._is_rewards_home_url(u) for u in urls)
+                    has_auth = await self._has_auth_cookies(context)
+                    if has_auth and (not already_on_rewards) and now - last_rewards_nav >= 8:
+                        try:
+                            body = await self._page_body_text(current, 1500)
+                        except Exception:
+                            body = ""
+                        if self._login_still_needs_credentials(body):
+                            await asyncio.sleep(1.0)
+                            continue
+                        if self._is_kmsi_prompt(body):
+                            if await self._try_accept_kmsi(current):
+                                self.log_signal.emit(
+                                    "已点击「保持登录」，继续进入 Rewards…",
+                                    "INFO",
+                                )
+                                await asyncio.sleep(1.5)
+                        try:
+                            self.log_signal.emit(
+                                "已检测到登录会话，正在打开 Rewards 仪表盘…",
+                                "INFO",
+                            )
+                            await current.goto(
+                                "https://rewards.bing.com/dashboard",
+                                wait_until=DOMCONTENTLOADED,
+                                timeout=60000,
+                            )
+                        except Exception as e:
+                            self.log_signal.emit(f"跳转 Rewards 失败: {e}", "WARN")
+                        last_rewards_nav = now
 
                     await asyncio.sleep(1.0)
 
